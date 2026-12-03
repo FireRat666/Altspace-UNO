@@ -291,6 +291,7 @@
 
             // Central Hub UI
             await this.buildCentralUI();
+            this.addInfoButton(); // not awaited: the game doesn't wait for the button
 
             this.log("Environment built.");
         }
@@ -633,6 +634,30 @@
                 handObj, hRoot, actionsRow, playBtn, drawBtn, passBtn, unoBtn, selectionLabel, cardsGrid, cardUIs,
                 confirmOverlay, confirmMsg, confirmButtonsRow, colorChoiceRow, swapChoiceRow, swapPlayerBtns, hPanel, turnIndicatorBtn
             };
+        }
+
+        // FireRat's shared (i) info button (credits, setup guide, donate) in the central panel's top
+        // right corner. Optional: if game-info.js doesn't load within a few seconds, there's no button.
+        async addInfoButton() {
+            const c = this.ui.centralPanel;
+            if (!c) return;
+            const gameInfo = window.FireGameInfo || await new Promise((resolve) => {
+                const s = document.createElement('script');
+                s.src = 'https://donate.firer.at/game-info.js';
+                s.onload = () => resolve(window.FireGameInfo || null);
+                s.onerror = () => { console.log('No info button: game-info.js did not load'); resolve(null); };
+                setTimeout(() => resolve(window.FireGameInfo || null), 5000);
+                document.head.appendChild(s);
+            });
+            if (!gameInfo) return;
+            try {
+                await gameInfo.attach({
+                    panel: c.panel, root: c.rootEl, anchor: c.obj, anchorScale: 0.15,
+                    panelPixels: [900, 1000], fontScale: 1.5,
+                    mount: { parent: this.root, position: [0, 2.0, 0], parentScale: 1 },
+                    game: 'UNO', guideUrl: 'https://uno.firer.at/'
+                });
+            } catch (e) { console.log('UNO: could not add the info button: ' + (e && e.message || e)); }
         }
 
         async buildCentralUI() {
