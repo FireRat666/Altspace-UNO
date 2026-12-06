@@ -442,7 +442,8 @@
                 }
             });
             const drawBtn = await createBtn(hPanel, actionsRow, "DRAW CARD", "#FF9800", () => {
-                this.confirm("Draw a card?", () => {
+                const pending = this.gameState?.pendingDraw || 0;
+                this.confirm(pending > 0 ? `Take ${pending} cards and end your turn?` : "Draw a card?", () => {
                     this.sendAction("draw-card");
                     this.selectedCardIds = [];
                 });
@@ -1095,6 +1096,7 @@
                 turnStartTime: null,
                 turnDuration: TURN_DURATION,
                 queue: [], // people waiting to sit down at the next game: [{ id, name }]
+                leftPlayers: {}, // seats of people who left, to give back if they rejoin: { userId: { position, timestamp } }
                 lastSound: null,
                 houseRules: {
                     stacking: true,           // Allow stacking draw_2 on draw_2, wild_draw_4 on draw cards
@@ -1234,6 +1236,7 @@
                         if (state.currentPlayerId === userId) {
                             this.nextTurn(state, userId);
                         }
+                        this.rememberSeat(state, player);
                         delete state.players[userId];
                         // Preserving seat positions by not reassigning them on leave
 
@@ -1507,6 +1510,7 @@
                             state.pendingDraw = 0;
                             this.nextTurn(state, timedOutPlayerId);
                         }
+                        this.rememberSeat(state, state.players[timedOutPlayerId]);
                         delete state.players[timedOutPlayerId];
                         // Preserving seat positions by not reassigning them on timeout
 
@@ -1538,12 +1542,35 @@
             return state;
         }
 
-        // Gives a seat to a player. Returns false if the table is full.
+        // Notes where a leaving player sat, so they get the same seat back if they rejoin.
+        rememberSeat(state, player) {
+            if (!player) return;
+            if (!state.leftPlayers) state.leftPlayers = {};
+            state.leftPlayers[player.id] = { position: player.position, timestamp: Date.now() };
+        }
+
+        // Gives a seat to a player: the one they had before if they left within 10 minutes and it's
+        // still free, otherwise the lowest free one. Returns false if the table is full.
         seatPlayer(state, userId, userName) {
             if (state.players[userId] || Object.keys(state.players).length >= MAX_PLAYERS) return false;
-            let availablePos = 0;
             const usedPositions = Object.values(state.players).map(p => p.position);
-            while (usedPositions.includes(availablePos)) availablePos++;
+            let availablePos = -1;
+
+            if (state.leftPlayers) {
+                // Forget seats older than 10 minutes
+                const tenMinutesAgo = Date.now() - 600000;
+                for (const uid of Object.keys(state.leftPlayers)) {
+                    if (state.leftPlayers[uid].timestamp < tenMinutesAgo) delete state.leftPlayers[uid];
+                }
+                const remembered = state.leftPlayers[userId];
+                if (remembered && !usedPositions.includes(remembered.position)) availablePos = remembered.position;
+                delete state.leftPlayers[userId];
+            }
+
+            if (availablePos === -1) {
+                availablePos = 0;
+                while (usedPositions.includes(availablePos)) availablePos++;
+            }
             state.players[userId] = {
                 id: userId,
                 name: userName,
@@ -1560,7 +1587,10 @@
         seatQueue(state) {
             const queue = state.queue || [];
             state.queue = [];
-            for (const q of queue) {
+            // People who are getting their old seat back sit down first, so a newcomer doesn't take it
+            const left = state.leftPlayers || {};
+            const ordered = [...queue.filter(q => left[q.id]), ...queue.filter(q => !left[q.id])];
+            for (const q of ordered) {
                 if (!scene.users[q.id]) continue; // left while waiting
                 if (!this.seatPlayer(state, q.id, q.name)) state.queue.push(q); // table full: keep waiting
             }
@@ -2113,7 +2143,9 @@
                             }
                         } else {
                             // Normal hand display logic
-                            slice.selectionLabel.text = this.selectedCardIds.length > 0 ? "Card Selected" : "";
+                            // Forget a selected card that's no longer in the hand (played, or swapped
+                            // away by the 7-0 rule): it can't be seen or unselected, and it hid DRAW.
+                            this.selectedCardIds = this.selectedCardIds.filter(id => localPlayer.hand.some(c => c.id === id));
 
                             let selectedCard = null;
                             if (this.selectedCardIds.length > 0) {
@@ -2176,7 +2208,18 @@
                             } else {
                                 slice.playBtn.text = "PLAY CARD";
                             }
-                            slice.drawBtn.SetStyles({ display: isMyTurn && this.selectedCardIds.length === 0 && !localPlayer.hasDrawnThisTurn ? 'flex' : 'none' });
+                            // DRAW stays available on your turn even with a card selected, so picking a
+                            // card you can't play never leaves you without a move.
+                            const pendingDraw = this.gameState.pendingDraw || 0;
+                            slice.drawBtn.text = pendingDraw > 0 ? `TAKE +${pendingDraw}` : "DRAW CARD";
+                            slice.drawBtn.SetStyles({ display: isMyTurn && !localPlayer.hasDrawnThisTurn ? 'flex' : 'none' });
+                            if (!selectedCard) {
+                                slice.selectionLabel.text = "";
+                            } else if (isMyTurn && !canPlaySelectedCard) {
+                                slice.selectionLabel.text = "That card can't be played now (tap it again to unselect)";
+                            } else {
+                                slice.selectionLabel.text = "Card Selected";
+                            }
                             slice.passBtn.SetStyles({ display: isMyTurn && localPlayer.hasDrawnThisTurn ? 'flex' : 'none' });
                             // Show UNO button at 2 cards (before playing second-to-last) or 1 card (after playing). This is intentional design.
                             slice.unoBtn.SetStyles({ display: (localPlayer.hand.length === 1 || localPlayer.hand.length === 2) && !localPlayer.hasCalledUno ? 'flex' : 'none' });
