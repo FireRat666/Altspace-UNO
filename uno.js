@@ -1598,6 +1598,9 @@
 
         // Uno Game Logic Helpers
         initializeNewGame(state) {
+            // Anyone still waiting in the queue plays in this game
+            this.seatQueue(state);
+
             // Preserve house rules across games — they persist from pre-game configuration
             const existingRules = state.houseRules;
 
@@ -2415,6 +2418,15 @@
                     this.applyGameLogic(this.gameState, "timeout-player", this.gameState.currentPlayerId, "System", { timedOutPlayerId: this.gameState.currentPlayerId, playSound: true });
                     stateChanged = true;
                 }
+            }
+
+            // Safety net: nobody should be waiting in the queue while no game is running. Every
+            // client writes the whole state, so a write from an older copy can put the queue back
+            // after the game-over step seated it.
+            if (!this.gameState.gameStarted && (this.gameState.queue || []).length > 0) {
+                const before = JSON.stringify([this.gameState.queue, Object.keys(this.gameState.players)]);
+                this.seatQueue(this.gameState);
+                if (JSON.stringify([this.gameState.queue, Object.keys(this.gameState.players)]) !== before) stateChanged = true;
             }
 
             if (stateChanged) {
