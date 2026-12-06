@@ -1079,6 +1079,7 @@
                 currentHostUid: null,
                 turnStartTime: null,
                 turnDuration: TURN_DURATION,
+                queue: [], // people waiting to sit down at the next game: [{ id, name }]
                 lastSound: null,
                 houseRules: {
                     stacking: true,           // Allow stacking draw_2 on draw_2, wild_draw_4 on draw cards
@@ -1177,25 +1178,24 @@
             const player = state.players[userId];
 
             switch (action) {
-                case "join-game":
-                    if (!player && !state.gameStarted && Object.keys(state.players).length < MAX_PLAYERS) {
-                        let availablePos = 0;
-                        const usedPositions = Object.values(state.players).map(p => p.position);
-                        while (usedPositions.includes(availablePos)) availablePos++;
-
-                        state.players[userId] = {
-                            id: userId,
-                            name: userName,
-                            hand: [],
-                            score: 0,
-                            position: availablePos, // Assign position
-                            hasCalledUno: false,
-                            hasDrawnThisTurn: false // Initialize new property
-                        };
-                        this.triggerSound(state, "join"); // Changed to triggerSound
+                case "join-game": {
+                    if (!state.queue) state.queue = [];
+                    const queued = state.queue.some(q => q.id === userId);
+                    if (!player && !queued) {
+                        if (state.gameStarted) {
+                            // A game is being played: wait in the queue and sit down when it ends.
+                            if (Object.keys(state.players).length + state.queue.length < MAX_PLAYERS) {
+                                state.queue.push({ id: userId, name: userName });
+                                this.triggerSound(state, "join");
+                            }
+                        } else if (this.seatPlayer(state, userId, userName)) {
+                            this.triggerSound(state, "join");
+                        }
                     }
                     break;
+                }
                 case "leave-game":
+                    if (state.queue) state.queue = state.queue.filter(q => q.id !== userId);
                     if (player) {
                         this.log(`Player ${userId} is leaving the game.`);
 
@@ -1234,6 +1234,7 @@
                             state.lastPlayedWildCard = null;
                             state.awaitingSevenSwapChoice = null;
                             state.turnStartTime = null; // No active turn, no timer
+                            this.seatQueue(state); // game over: the queue sits down
                         }
                     }
                     break;
@@ -1509,6 +1510,7 @@
                             state.lastPlayedWildCard = null;
                             state.awaitingSevenSwapChoice = null;
                             state.turnStartTime = null; // No active turn, no timer
+                            this.seatQueue(state); // game over: the queue sits down
                         }
                         if (data.playSound !== false) { // Only play sound if explicitly not false
                             this.triggerSound(state, "leave"); // Changed to triggerSound
@@ -1519,6 +1521,34 @@
 
             state.lastAction = { action, userId, data, timestamp: Date.now() };
             return state;
+        }
+
+        // Gives a seat to a player. Returns false if the table is full.
+        seatPlayer(state, userId, userName) {
+            if (state.players[userId] || Object.keys(state.players).length >= MAX_PLAYERS) return false;
+            let availablePos = 0;
+            const usedPositions = Object.values(state.players).map(p => p.position);
+            while (usedPositions.includes(availablePos)) availablePos++;
+            state.players[userId] = {
+                id: userId,
+                name: userName,
+                hand: [],
+                score: 0,
+                position: availablePos,
+                hasCalledUno: false,
+                hasDrawnThisTurn: false
+            };
+            return true;
+        }
+
+        // When a game ends, everyone in the queue who is still in the space sits down.
+        seatQueue(state) {
+            const queue = state.queue || [];
+            state.queue = [];
+            for (const q of queue) {
+                if (!scene.users[q.id]) continue; // left while waiting
+                if (!this.seatPlayer(state, q.id, q.name)) state.queue.push(q); // table full: keep waiting
+            }
         }
 
         // Uno Game Logic Helpers
@@ -1644,6 +1674,7 @@
                 this.log(`Player ${winnerPlayer.name} wins the round! Awarded ${roundScore} points (Total: ${winnerPlayer.score}).`);
             }
             this.triggerSound(state, "win");
+            this.seatQueue(state); // game over: the queue sits down
         }
 
         // Shared card-play finalization used by play-card, draw-card (force play / draw-to-play)
@@ -1912,13 +1943,19 @@
             const isMyTurn = this.gameState.currentPlayerId === localUid;
             const userIsHost = this.isHost(); // Get host status
 
-            // Update Central Hub
-            this.ui.joinBtn.SetStyles({ display: isPlaying ? 'none' : 'flex' });
-            this.ui.leaveBtn.SetStyles({ display: isPlaying ? 'flex' : 'none' });
+            const numPlayers = Object.keys(players).length;
+            const queue = this.gameState.queue || [];
+            const isQueued = queue.some(q => q.id === localUid);
+
+            // Update Central Hub. During a game, JOIN puts you in the queue for the next one.
+            const hasRoom = numPlayers + queue.length < MAX_PLAYERS;
+            this.ui.joinBtn.text = this.gameState.gameStarted ? "JOIN NEXT GAME" : "JOIN GAME";
+            this.ui.joinBtn.SetStyles({ display: (!isPlaying && !isQueued && hasRoom) ? 'flex' : 'none' });
+            this.ui.leaveBtn.text = isQueued ? "LEAVE QUEUE" : "LEAVE GAME";
+            this.ui.leaveBtn.SetStyles({ display: (isPlaying || isQueued) ? 'flex' : 'none' });
             this.ui.creditLabel.SetStyles({ display: isPlaying ? 'none' : 'flex' });
             this.ui.claimHostBtn.SetStyles({ display: userIsHost ? 'none' : 'flex' }); // Show claim host button if not host
 
-            const numPlayers = Object.keys(players).length;
             const minPlayers = 2; // Uno needs at least 2 players
 
             if (!this.gameState.gameStarted) {
@@ -1932,7 +1969,12 @@
                     this.ui.dealBtn.SetStyles({ display: userIsHost ? 'flex' : 'none' });
                 }
             } else {
-                this.ui.statusLabel.SetStyles({ display: 'none' });
+                if (queue.length > 0) {
+                    this.ui.statusLabel.text = `Joining next game: ${queue.map(q => q.name).join(", ")}`;
+                    this.ui.statusLabel.SetStyles({ display: 'flex' });
+                } else {
+                    this.ui.statusLabel.SetStyles({ display: 'none' });
+                }
                 this.ui.dealBtn.SetStyles({ display: 'none' });
             }
 
