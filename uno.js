@@ -754,9 +754,24 @@
 
             const creditLabel = panel.CreateLabel(undefined, rootEl);
             await creditLabel.Async();
-            creditLabel.text = "UNO! is a registered trademark of Mattel, Inc.\nAdapted for Altspace & Banter by FireRat\nBeta v0.3.2";
+            creditLabel.text = "UNO! is a registered trademark of Mattel, Inc.\nAdapted for Altspace & Banter by FireRat\nBeta v0.3.3";
             creditLabel.SetStyles({ backgroundColor: 'rgba(0, 0, 0, 0)', color: '#aaaaaa', fontSize: '25px', marginTop: '20px', textAlign: 'center' });
             this.ui.creditLabel = creditLabel;
+
+            // Whose turn it is and how long they have left (see updateTurnLabel)
+            const turnLabel = panel.CreateLabel(undefined, rootEl);
+            await turnLabel.Async();
+            turnLabel.text = "";
+            turnLabel.SetStyles({
+                display: 'none',
+                backgroundColor: 'rgba(0, 0, 0, 0)',
+                color: 'white',
+                fontSize: '44px',
+                fontWeight: 'bold',
+                textAlign: 'center',
+                marginBottom: '15px'
+            });
+            this.ui.turnLabel = turnLabel;
 
             // Current Card Display Area
             const currentCardContainer = panel.CreateVisualElement(rootEl);
@@ -1988,6 +2003,7 @@
             } else {
                 this.ui.currentCard.container.SetStyles({ display: 'none' });
             }
+            this.updateTurnLabel();
 
             // Winner Display
             if (this.gameState.winner) {
@@ -2234,10 +2250,52 @@
             }
         }
 
+        // The text for the center panel's turn line: who is playing and their time left.
+        // Returns null when no turn is running.
+        turnText() {
+            const state = this.gameState;
+            if (!state || !state.gameStarted || state.winner || !state.currentPlayerId) return null;
+            const player = state.players[state.currentPlayerId];
+            if (!player) return null;
+            const isLocal = scene.localUser && state.currentPlayerId === scene.localUser.uid;
+            const name = player.name || "Player";
+
+            let text;
+            if (state.awaitingColorChoice === state.currentPlayerId) {
+                text = isLocal ? "YOUR TURN: pick a color" : `${name} is picking a color`;
+            } else if (state.awaitingSevenSwapChoice === state.currentPlayerId) {
+                text = isLocal ? "YOUR TURN: pick who to swap with" : `${name} is picking who to swap with`;
+            } else {
+                text = isLocal ? "YOUR TURN" : `${name}'s turn`;
+            }
+
+            let secondsLeft = null;
+            if (state.turnStartTime) {
+                secondsLeft = Math.max(0, Math.ceil(((state.turnDuration || TURN_DURATION) - ageOf(state.turnStartTime)) / 1000));
+                text += ` - ${secondsLeft}s`;
+            }
+            return { text, isLocal, secondsLeft };
+        }
+
+        updateTurnLabel() {
+            const label = this.ui.turnLabel;
+            if (!label) return;
+            const turn = this.turnText();
+            if (!turn) {
+                label.SetStyles({ display: 'none' });
+                return;
+            }
+            label.text = turn.text;
+            // Green when it's you, white for others, red for the last 15 seconds
+            const color = turn.secondsLeft !== null && turn.secondsLeft <= 15 ? '#ff5252' : (turn.isLocal ? '#4CAF50' : 'white');
+            label.SetStyles({ display: 'flex', color });
+        }
+
         updateTimerDisplay() {
             if (this.culled) return;
             if (!this.gameState || !this.gameState.players || !scene.localUser) return;
             const players = this.gameState.players;
+            this.updateTurnLabel();
 
             for (let i = 0; i < MAX_PLAYERS; i++) {
                 const slice = this.ui.slices[i];
