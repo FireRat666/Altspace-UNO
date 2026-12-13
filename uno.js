@@ -6,6 +6,15 @@
     const MAX_HAND_CARDS = 20; // Uno can have many cards in hand
     const TURN_DURATION = 90 * 1000; // 90 seconds in milliseconds
     const DISCONNECT_TIMEOUT_MS = 45000; // 45 seconds grace period
+    // --- AI players ---
+    // The host can add AI players (ids starting "ai-") before a game, and picks how well they play
+    // (state.aiLevel). The host plays for them. When the table is full and a person joins, they take
+    // an AI's seat straight away, hand and all, even in the middle of a game.
+    //   easy: plays a random playable card, picks a random colour, sometimes forgets UNO
+    //   hard: keeps wilds for when it's stuck, follows the colour it holds most of, hits the
+    //         next player with skips and draws when they are close to winning, and always calls UNO
+    const AI_PREFIX = 'ai-';
+    const isAIId = uid => typeof uid === 'string' && uid.startsWith(AI_PREFIX);
 
     // --- Hearing distance ---
     // Sounds fade with the local player's distance from the game: full volume within `near` metres,
@@ -743,6 +752,10 @@
             this.ui.joinBtn = await createBtn(buttonsRow, "JOIN GAME", "#2196F3", () => this.sendAction("join-game"));
             this.ui.dealBtn = await createBtn(buttonsRow, "START GAME", "#4CAF50", () => this.sendAction("start-game"));
             this.ui.leaveBtn = await createBtn(buttonsRow, "LEAVE GAME", "#F44336", () => this.sendAction("leave-game"));
+            this.ui.addAIBtn = await createBtn(buttonsRow, "+ AI", "#6a1b9a", () => this.sendAction("add-ai", { at: Date.now() }));
+            this.ui.removeAIBtn = await createBtn(buttonsRow, "- AI", "#4a148c", () => this.sendAction("remove-ai", { at: Date.now() }));
+            this.ui.aiLevelBtn = await createBtn(buttonsRow, "AI: HARD", "#7b1fa2", () =>
+                this.sendAction("set-ai-level", { level: this.gameState && this.gameState.aiLevel === 'easy' ? 'hard' : 'easy' }));
             this.ui.muteBtn = await createBtn(buttonsRow, "🔊", "#607D8B", () => {
                 this.isMuted = !this.isMuted;
                 this.ui.muteBtn.text = this.isMuted ? "🔇" : "🔊";
@@ -1161,8 +1174,25 @@
                     delete updated._triggerSound;
                 }
                 // Only update if logic applied changes
+                // The last few actions' ids stay in the state (later writes keep them), so we can
+                // tell whether ours is in there even after someone else has acted.
+                const actionId = Math.random().toString(36).slice(2, 9);
+                updated.recentActionIds = [...(updated.recentActionIds || []).slice(-9), actionId];
                 await scene.SetPublicSpaceProps({ [this.stateKey]: JSON.stringify(updated) });
                 this.sync(); // Sync immediately after updating the space state
+                // Everyone writes the whole state, so two writes at the same moment can lose one of
+                // them (say a player calls UNO while another plays). Check ours landed; if another
+                // write replaced it, apply the action again to the newer state.
+                const attempt = (data && data._attempt) || 0;
+                if (attempt < 4) {
+                    await new Promise(r => setTimeout(r, 400));
+                    const now = scene.spaceState.public[this.stateKey] || '';
+                    if (!now.includes(`"${actionId}"`)) {
+                        this.log(`Action ${action} was overwritten, sending again (attempt ${attempt + 1})`);
+                        await new Promise(r => setTimeout(r, 100 + Math.random() * 300));
+                        return this.sendAction(action, { ...data, _attempt: attempt + 1 }, senderUid);
+                    }
+                }
             }
         }
 
@@ -1195,9 +1225,42 @@
             const player = state.players[userId];
 
             switch (action) {
+                case "set-ai-level":
+                    if (state.currentHostUid === userId && ['easy', 'hard'].includes(data.level)) state.aiLevel = data.level;
+                    break;
+                case "add-ai":
+                    if (state.currentHostUid === userId && (!state.gameStarted || state.winner)) {
+                        const taken = new Set(Object.values(state.players).map(p => p.name));
+                        let n = 1;
+                        while (taken.has(`AI ${n}`)) n++;
+                        if (this.seatPlayer(state, AI_PREFIX + Math.random().toString(36).slice(2, 8), `AI ${n}`)) this.triggerSound(state, "join");
+                    }
+                    break;
+                case "remove-ai": {
+                    const ais = Object.keys(state.players).filter(isAIId);
+                    const aiId = ais[ais.length - 1];
+                    if (state.currentHostUid === userId && aiId) {
+                        state = this.applyGameLogic(state, "leave-game", aiId, state.players[aiId].name, {}) || state;
+                        if (state.leftPlayers) delete state.leftPlayers[aiId];
+                    }
+                    break;
+                }
                 case "join-game": {
                     if (!state.queue) state.queue = [];
                     const queued = state.queue.some(q => q.id === userId);
+                    const aiSeat = Object.keys(state.players).find(isAIId);
+                    if (!player && !queued && aiSeat && Object.keys(state.players).length + state.queue.length >= MAX_PLAYERS) {
+                        // Table full: take over an AI's seat (its hand, its turn, anything it was choosing).
+                        const ai = state.players[aiSeat];
+                        delete state.players[aiSeat];
+                        state.players[userId] = { ...ai, id: userId, name: userName };
+                        for (const k of ['currentPlayerId', 'awaitingColorChoice', 'awaitingSevenSwapChoice']) {
+                            if (state[k] === aiSeat) state[k] = userId;
+                        }
+                        if (state.winner === aiSeat) state.winner = userId;
+                        this.triggerSound(state, "join");
+                        break;
+                    }
                     if (!player && !queued) {
                         if (state.gameStarted) {
                             // A game is being played: wait in the queue and sit down when it ends.
@@ -1997,8 +2060,15 @@
 
             // Update Central Hub. During a game, JOIN puts you in the queue for the next one.
             const hasRoom = numPlayers + queue.length < MAX_PLAYERS;
-            this.ui.joinBtn.text = this.gameState.gameStarted ? "JOIN NEXT GAME" : "JOIN GAME";
-            this.ui.joinBtn.SetStyles({ display: (!isPlaying && !isQueued && hasRoom) ? 'flex' : 'none' });
+            const numAI = Object.keys(players).filter(isAIId).length;
+            const takesAISeat = !hasRoom && numAI > 0; // a full table with an AI: joining takes its seat now
+            this.ui.joinBtn.text = this.gameState.gameStarted && !takesAISeat ? "JOIN NEXT GAME" : "JOIN GAME";
+            this.ui.joinBtn.SetStyles({ display: (!isPlaying && !isQueued && (hasRoom || takesAISeat)) ? 'flex' : 'none' });
+            const between = !this.gameState.gameStarted || !!this.gameState.winner;
+            this.ui.addAIBtn.SetStyles({ display: userIsHost && between && hasRoom ? 'flex' : 'none' });
+            this.ui.removeAIBtn.SetStyles({ display: userIsHost && numAI > 0 ? 'flex' : 'none' });
+            this.ui.aiLevelBtn.text = this.gameState.aiLevel === 'easy' ? "AI: EASY" : "AI: HARD";
+            this.ui.aiLevelBtn.SetStyles({ display: userIsHost && numAI > 0 ? 'flex' : 'none' });
             this.ui.leaveBtn.text = isQueued ? "LEAVE QUEUE" : "LEAVE GAME";
             this.ui.leaveBtn.SetStyles({ display: (isPlaying || isQueued) ? 'flex' : 'none' });
             this.ui.creditLabel.SetStyles({ display: isPlaying ? 'none' : 'flex' });
@@ -2386,6 +2456,7 @@
             // Handle disconnected players and automatic timeouts
             for (const userId in this.gameState.players) {
                 const player = this.gameState.players[userId];
+                if (isAIId(userId)) continue; // AI players never disconnect
                 const isPresent = !!scene.users[userId];
 
                 if (isPresent && player.isDisconnected) {
@@ -2429,9 +2500,73 @@
                 if (JSON.stringify([this.gameState.queue, Object.keys(this.gameState.players)]) !== before) stateChanged = true;
             }
 
+            if (this.driveAI(this.gameState)) stateChanged = true;
+
             if (stateChanged) {
                 this.updateState({});
             }
+        }
+
+        // Host: plays one step for an AI player whose move it is, a moment after it becomes its move.
+        // True if the state changed.
+        driveAI(state) {
+            if (!state.gameStarted || state.winner) return false;
+            const aiId = [state.awaitingColorChoice, state.awaitingSevenSwapChoice, state.currentPlayerId].find(isAIId);
+            if (!aiId || !state.players[aiId]) { this._aiStep = null; return false; }
+            // Wait 1-2 seconds from when this step first came up, so people can follow it.
+            const step = `${aiId}|${state.currentCard && state.currentCard.id}|${state.awaitingColorChoice}|${state.awaitingSevenSwapChoice}|${state.players[aiId].hand.length}`;
+            if (!this._aiStep || this._aiStep.key !== step) this._aiStep = { key: step, at: Date.now() + 1000 + Math.random() * 1000 };
+            if (Date.now() < this._aiStep.at) return false;
+            this._aiStep = null;
+
+            const me = state.players[aiId];
+            const hard = state.aiLevel !== 'easy';
+            const colors = ["red", "green", "blue", "yellow"];
+            // The colour it holds most of (ignoring wilds); random on easy.
+            const bestColor = () => {
+                if (!hard) return colors[Math.floor(Math.random() * 4)];
+                const count = { red: 0, green: 0, blue: 0, yellow: 0 };
+                for (const c of me.hand) if (count[c.color] !== undefined) count[c.color]++;
+                return colors.reduce((a, b) => count[b] > count[a] ? b : a, colors[Math.floor(Math.random() * 4)]);
+            };
+            const act = (action, data = {}) => !!this.applyGameLogic(state, action, aiId, me.name, data);
+
+            if (state.awaitingColorChoice === aiId) return act("choose-wild-color", { chosenColor: bestColor() });
+            if (state.awaitingSevenSwapChoice === aiId) {
+                const others = Object.values(state.players).filter(p => p.id !== aiId);
+                others.sort((a, b) => a.hand.length - b.hand.length);
+                const target = hard ? others[0] : others[Math.floor(Math.random() * others.length)];
+                return act("choose-seven-swap", { targetPlayerId: target.id });
+            }
+            if (state.currentPlayerId !== aiId || state.awaitingColorChoice || state.awaitingSevenSwapChoice) return false;
+
+            const rules = state.houseRules || {};
+            let playable = me.hand.filter(c => this.isValidPlay(c, state.currentCard, state.pendingDraw, rules));
+            if (me.hasDrawnThisTurn && rules.playAnyAfterDraw === false) playable = playable.filter(c => c.id === me.lastDrawnCardId);
+            if (!playable.length) return act(me.hasDrawnThisTurn ? "pass-turn" : "draw-card");
+
+            let card;
+            if (!hard) {
+                card = playable[Math.floor(Math.random() * playable.length)];
+            } else {
+                // Next player in turn order, to see whether they are close to going out.
+                const order = Object.values(state.players).sort((a, b) => a.position - b.position).map(p => p.id);
+                const nextId = order[(order.indexOf(aiId) + state.direction + order.length) % order.length];
+                const nextClose = state.players[nextId] && state.players[nextId].hand.length <= 2;
+                const count = {};
+                for (const c of me.hand) count[c.color] = (count[c.color] || 0) + 1;
+                const score = c => {
+                    if (c.type === "wild_draw_4") return nextClose ? 50 : -30;
+                    if (c.type === "wild") return -20;
+                    let v = (count[c.color] || 0) * 3;
+                    if (c.type === "action") v += nextClose ? 25 : 2;
+                    return v + Math.random();
+                };
+                card = playable.reduce((a, b) => score(b) > score(a) ? b : a);
+            }
+            // UNO is called before playing the second-to-last (or last) card.
+            if (me.hand.length <= 2 && !me.hasCalledUno && (hard || Math.random() < 0.6)) act("call-uno");
+            return act("play-card", { cardId: card.id });
         }
     }
 
