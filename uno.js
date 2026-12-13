@@ -761,7 +761,7 @@
                 this.ui.muteBtn.text = this.isMuted ? "🔇" : "🔊";
             });
             this.ui.claimHostBtn = await createBtn(buttonsRow, "CLAIM HOST", "#e69900", () => {
-                if (!this.isHost()) { // Only allow claiming if not already host
+                if (!this.isHost() && this.mayClaimHost(this.ui.claimHostBtn)) { // Only allow claiming if not already host
                     this.updateState({ currentHostUid: scene.localUser.uid });
                 }
             });
@@ -1008,6 +1008,21 @@
         }
 
         // Helper to determine if local user is the host
+        // CLAIM HOST only works when the current host has left the space, or for the space owner, so a
+        // passer-by can't take over a game in progress.
+        mayClaimHost(button) {
+            const host = this.gameState && this.gameState.currentHostUid;
+            const me = scene.localUser && String(scene.localUser.uid);
+            const owner = scene.space && scene.space.owner && String(scene.space.owner.uid);
+            if (!host || !(scene.users || {})[host] || (owner && owner === me)) return true;
+            if (button) {
+                const old = button.text;
+                button.text = "HOST IS HERE";
+                setTimeout(() => { button.text = old; }, 2000);
+            }
+            return false;
+        }
+
         isHost() {
             if (!scene || !scene.localUser) return false;
             return hostFor(this) === scene.localUser.uid;
