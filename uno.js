@@ -2616,6 +2616,10 @@
             const rules = state.houseRules || {};
             let playable = me.hand.filter(c => this.isValidPlay(c, state.currentCard, state.pendingDraw, rules));
             if (me.hasDrawnThisTurn && rules.playAnyAfterDraw === false) playable = playable.filter(c => c.id === me.lastDrawnCardId);
+            // UNO is called before playing the second-to-last (or last) card. Decided before drawing too,
+            // because Draw-to-Play and Force Play can play the drawn card straight away, leaving no
+            // chance to call it afterwards.
+            if (me.hand.length <= 2 && !me.hasCalledUno && (hard || Math.random() < 0.6)) act("call-uno");
             if (!playable.length) return act(me.hasDrawnThisTurn ? "pass-turn" : "draw-card");
 
             let card;
@@ -2637,8 +2641,6 @@
                 };
                 card = playable.reduce((a, b) => score(b) > score(a) ? b : a);
             }
-            // UNO is called before playing the second-to-last (or last) card.
-            if (me.hand.length <= 2 && !me.hasCalledUno && (hard || Math.random() < 0.6)) act("call-uno");
             return act("play-card", { cardId: card.id });
         }
     }
