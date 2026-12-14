@@ -780,7 +780,7 @@
             this.ui.joinBtn = await createBtn(buttonsRow, "JOIN GAME", "#2196F3", () => this.sendAction("join-game"));
             this.ui.dealBtn = await createBtn(buttonsRow, "START GAME", "#4CAF50", () => this.sendAction("start-game"));
             this.ui.leaveBtn = await createBtn(buttonsRow, "LEAVE GAME", "#F44336", () => this.sendAction("leave-game"));
-            this.ui.addAIBtn = await createBtn(buttonsRow, "+ AI", "#6a1b9a", () => this.sendAction("add-ai", { at: Date.now() }));
+            this.ui.addAIBtn = await createBtn(buttonsRow, "+ AI", "#6a1b9a", () => this.sendAction("add-ai", { at: Date.now(), id: AI_PREFIX + Math.random().toString(36).slice(2, 8) }));
             this.ui.removeAIBtn = await createBtn(buttonsRow, "- AI", "#4a148c", () => this.sendAction("remove-ai", { at: Date.now() }));
             this.ui.aiLevelBtn = await createBtn(buttonsRow, "AI: HARD", "#7b1fa2", () =>
                 this.sendAction("set-ai-level", { level: this.gameState && this.gameState.aiLevel === 'easy' ? 'hard' : 'easy' }));
@@ -1096,7 +1096,8 @@
         hostChangeAge(state, host) {
             if (!state.hostSince) return this._hostWatch && this._hostWatch.uid === host ? Date.now() - this._hostWatch.since : Infinity;
             const seen = ageOf(state.hostSince, `host:${host}`);
-            return state.hostSince === this._initialHostSince ? Math.max(seen, Date.now() - state.hostSince) : seen;
+            // The same tenure as at load: the same host and the same hostSince.
+            return `${host}|${state.hostSince}` === this._initialHostSince ? Math.max(seen, Date.now() - state.hostSince) : seen;
         }
 
         isHost() {
@@ -1143,7 +1144,7 @@
             }
             // The host tenure in the first state this device reads (none, if it has no host): only that
             // one predates this device, so only it may use the writer's clock (see hostChangeAge).
-            if (this._initialHostSince === undefined) this._initialHostSince = (newGameState && newGameState.currentHostUid && newGameState.hostSince) || null;
+            if (this._initialHostSince === undefined) this._initialHostSince = (newGameState && newGameState.currentHostUid && newGameState.hostSince) ? `${newGameState.currentHostUid}|${newGameState.hostSince}` : null;
 
             if (!newGameState) {
                 // If no state exists in space, initialize a default local state
@@ -1323,11 +1324,14 @@
                     if (state.currentHostUid === userId && ['easy', 'hard'].includes(data.level)) state.aiLevel = data.level;
                     break;
                 case "add-ai":
-                    if (state.currentHostUid === userId && (!state.gameStarted || state.winner)) {
+                    // The id is chosen once per press, so a retry of a write that did land adds no second AI.
+                    if (state.currentHostUid === userId && (!state.gameStarted || state.winner) &&
+                        !(data && data.id && state.players[data.id])) {
                         const taken = new Set(Object.values(state.players).map(p => p.name));
                         let n = 1;
                         while (taken.has(`AI ${n}`)) n++;
-                        if (this.seatPlayer(state, AI_PREFIX + Math.random().toString(36).slice(2, 8), `AI ${n}`)) this.triggerSound(state, "join");
+                        const newId = (data && typeof data.id === 'string' && isAIId(data.id)) ? data.id : AI_PREFIX + Math.random().toString(36).slice(2, 8);
+                        if (this.seatPlayer(state, newId, `AI ${n}`)) this.triggerSound(state, "join");
                     }
                     break;
                 case "remove-ai": {
@@ -1352,6 +1356,8 @@
                             if (state[k] === aiSeat) state[k] = userId;
                         }
                         if (state.winner === aiSeat) state.winner = userId;
+                        // A 7-0 swap dialog opened before this may still name the AI: it means this seat now.
+                        state.seatTakeovers = { ...(state.seatTakeovers || {}), [aiSeat]: userId };
                         this.triggerSound(state, "join");
                         break;
                     }
@@ -1419,6 +1425,7 @@
                     const isHostSender = state.currentHostUid === userId;
                     if (isHostSender && (!state.gameStarted || state.winner) && Object.keys(state.players).length >= 2) {
                         state = this.initializeNewGame(state);
+                        state.seatTakeovers = {};
                         this.triggerSound(state, "start");
                     }
                     break;
@@ -1586,6 +1593,9 @@
                 }
                 case "choose-seven-swap": {
                     // 7-0 rule: player who played a 7 chooses who to swap hands with
+                    if (data && data.targetPlayerId && !state.players[data.targetPlayerId] && state.seatTakeovers && state.seatTakeovers[data.targetPlayerId]) {
+                        data = { ...data, targetPlayerId: state.seatTakeovers[data.targetPlayerId] };
+                    }
                     if (state.awaitingSevenSwapChoice === userId && data.targetPlayerId && state.players[data.targetPlayerId]) {
                         // Prevent self-swap exploit
                         if (data.targetPlayerId === userId) {
@@ -2646,7 +2656,8 @@
             // UNO is called before playing the second-to-last (or last) card. Decided before drawing too,
             // because Draw-to-Play and Force Play can play the drawn card straight away, leaving no
             // chance to call it afterwards.
-            if (me.hand.length <= 2 && !me.hasCalledUno && (hard || Math.random() < 0.6)) act("call-uno");
+            // A step of its own, saved before the card is played, so its sound isn't replaced by the play's.
+            if (me.hand.length <= 2 && !me.hasCalledUno && (hard || Math.random() < 0.6) && act("call-uno")) return true;
             if (!playable.length) return act(me.hasDrawnThisTurn ? "pass-turn" : "draw-card");
 
             let card;
