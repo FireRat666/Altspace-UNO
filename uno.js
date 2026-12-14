@@ -123,9 +123,12 @@
     // be minutes or hours apart. So a stored timestamp is never compared with this device's clock:
     // it's treated as a marker, and its age is counted from when this device first saw it.
     const firstSeen = new Map();
-    function ageOf(ts) {
-        if (!firstSeen.has(ts)) firstSeen.set(ts, Date.now());
-        return Date.now() - firstSeen.get(ts);
+    // `event` names what the timestamp belongs to (a host's tenure, a player's timer), so a new
+    // event gets a fresh age even if its timestamp matches an earlier one.
+    function ageOf(ts, event = '') {
+        const key = `${event}|${ts}`;
+        if (!firstSeen.has(key)) firstSeen.set(key, Date.now());
+        return Date.now() - firstSeen.get(key);
     }
 
     // --- Host ---
@@ -155,10 +158,7 @@
         const seated = Object.keys((state && state.players) || {}).filter(uid => users[uid]).sort();
         // Local timers: when this host started, and since when they've been sitting out.
         if (!game._hostWatch || game._hostWatch.uid !== host) game._hostWatch = { uid: host, since: now };
-        if (state && state.hostSince) ageOf(state.hostSince); // start its age on this device's clock (see hostChangeAge)
-        // The host's tenure in the state this device loaded at startup (null if it had no host): only
-        // that one predates this device, so only it may use the writer's clock (see hostChangeAge).
-        if (game._initialHostSince === undefined && game.readyTime) game._initialHostSince = (host && state && state.hostSince) || null;
+        if (state && state.hostSince) ageOf(state.hostSince, `host:${host}`); // start its age on this device's clock (see hostChangeAge)
         const out = !!host && seated.length > 0 && !seated.includes(host) && !isStaff(host);
         if (!out) game._hostOut = null;
         else if (!game._hostOut || game._hostOut.uid !== host) game._hostOut = { uid: host, since: now };
@@ -1095,7 +1095,7 @@
         // client saw the host.
         hostChangeAge(state, host) {
             if (!state.hostSince) return this._hostWatch && this._hostWatch.uid === host ? Date.now() - this._hostWatch.since : Infinity;
-            const seen = ageOf(state.hostSince);
+            const seen = ageOf(state.hostSince, `host:${host}`);
             return state.hostSince === this._initialHostSince ? Math.max(seen, Date.now() - state.hostSince) : seen;
         }
 
@@ -1141,6 +1141,9 @@
                 this.log("Error parsing game state from space:", error);
                 return;
             }
+            // The host tenure in the first state this device reads (none, if it has no host): only that
+            // one predates this device, so only it may use the writer's clock (see hostChangeAge).
+            if (this._initialHostSince === undefined) this._initialHostSince = (newGameState && newGameState.currentHostUid && newGameState.hostSince) || null;
 
             if (!newGameState) {
                 // If no state exists in space, initialize a default local state
