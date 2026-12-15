@@ -159,7 +159,8 @@
         // Local timers: when this host started, and since when they've been sitting out.
         if (!game._hostWatch || game._hostWatch.uid !== host) game._hostWatch = { uid: host, since: now };
         if (state && state.hostSince) ageOf(state.hostSince, `host:${host}`); // start its age on this device's clock (see hostChangeAge)
-        const out = !!host && seated.length > 0 && !seated.includes(host) && !isStaff(host);
+        // Only time sitting out while a game is on counts (not lobby time).
+        const out = !!host && !!(state && state.gameStarted) && seated.length > 0 && !seated.includes(host) && !isStaff(host);
         if (!out) game._hostOut = null;
         else if (!game._hostOut || game._hostOut.uid !== host) game._hostOut = { uid: host, since: now };
         if (host && users[host]) {
