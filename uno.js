@@ -441,7 +441,10 @@
             await actionsRow.Async();
             actionsRow.SetStyles({
                 display: 'flex',
+                width: '100%',
                 flexDirection: 'row',
+                flexWrap: 'wrap',
+                justifyContent: 'center',
                 marginBottom: '20px',
                 backgroundColor: 'rgba(0, 0, 0, 0)' // This should be fully transparent
             });
@@ -751,17 +754,19 @@
             await buttonsRow.Async();
             buttonsRow.SetStyles({
                 display: 'flex',
+                width: '100%',
                 flexDirection: 'row',
-                marginBottom: '20px',
+                flexWrap: 'wrap',
+                justifyContent: 'center',
                 backgroundColor: 'rgba(0, 0, 0, 0)',
                 paddingTop: '5px',
                 paddingBottom: '5px',
                 paddingLeft: '5px',
                 paddingRight: '5px',
                 marginTop: '5px',
-                marginBottom: '5px',
-                marginLeft: '5px',
-                marginRight: '5px'
+                marginBottom: '10px',
+                marginLeft: '0px',
+                marginRight: '0px'
             });
 
             const createBtn = async (parent, text, color, handler) => {
