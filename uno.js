@@ -6,6 +6,15 @@
     const MAX_HAND_CARDS = 20; // Uno can have many cards in hand
     const TURN_DURATION = 90 * 1000; // 90 seconds in milliseconds
     const DISCONNECT_TIMEOUT_MS = 45000; // 45 seconds grace period
+    // --- AI players ---
+    // The host can add AI players (ids starting "ai-") before a game, and picks how well they play
+    // (state.aiLevel). The host plays for them. When the table is full and a person joins, they take
+    // an AI's seat straight away, hand and all, even in the middle of a game.
+    //   easy: plays a random playable card, picks a random colour, sometimes forgets UNO
+    //   hard: keeps wilds for when it's stuck, follows the colour it holds most of, hits the
+    //         next player with skips and draws when they are close to winning, and always calls UNO
+    const AI_PREFIX = 'ai-';
+    const isAIId = uid => typeof uid === 'string' && uid.startsWith(AI_PREFIX);
 
     // --- Hearing distance ---
     // Sounds fade with the local player's distance from the game: full volume within `near` metres,
@@ -114,9 +123,143 @@
     // be minutes or hours apart. So a stored timestamp is never compared with this device's clock:
     // it's treated as a marker, and its age is counted from when this device first saw it.
     const firstSeen = new Map();
-    function ageOf(ts) {
-        if (!firstSeen.has(ts)) firstSeen.set(ts, Date.now());
-        return Date.now() - firstSeen.get(ts);
+    // `event` names what the timestamp belongs to (a host's tenure, a player's timer), so a new
+    // event gets a fresh age even if its timestamp matches an earlier one.
+    function ageOf(ts, event = '') {
+        const key = `${event}|${ts}`;
+        if (!firstSeen.has(key)) firstSeen.set(key, steadyNow());
+        return steadyNow() - firstSeen.get(key);
+    }
+
+    // --- Shared internet time ---
+    // Players' clocks can be minutes apart, so times saved in the game (a turn's start, a deadline) can't be
+    // compared with this device's clock directly. When the game loads it asks the internet for the time
+    // (firer.at first, then public time servers) and netNow() is that time, kept running on a steady clock
+    // (performance.now, which changing the device's clock doesn't move). If no source answers, netNow() is
+    // this device's own clock and NET_TIME.synced stays false. A time saved in the game counts as internet
+    // time only if it was saved with a matching internet-time copy beside it; anything else is timed from when this device first saw
+    // it, as before. Every minute the steady clock is checked against the device's clock: if they have
+    // drifted apart (the clock was changed, or the device slept), the time is asked for again, and until it
+    // answers the game falls back to the device's clock. One check is shared by every FireRat game on the page.
+    const NET_TIME = (() => {
+        const w = typeof window !== 'undefined' ? window : {};
+        if (w.__firerNetTime4) return w.__firerNetTime4;
+        const mono = () => (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
+        const clock = { synced: false, source: 'device', base: null, offset: 0, mono };
+        const listeners = new Set();
+        clock.onChange = fn => { listeners.add(fn); };
+        const changed = () => { for (const fn of listeners) { try { fn(); } catch (e) { console.error(e); } } };
+        w.__firerNetTime4 = clock;
+        clock.now = () => clock.synced && clock.base ? clock.base.net + (mono() - clock.base.mono) : Date.now();
+        // Asks one source; returns the internet time at the steady-clock moment the answer arrived (half the
+        // round trip after the server read its clock).
+        const ask = async (url, read) => {
+            const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+            const timer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
+            try {
+                const m0 = mono();
+                const res = await fetch(url, { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const server = await read(res);
+                const m1 = mono();
+                if (!Number.isFinite(server)) throw new Error('no time in the answer');
+                return { net: server + (m1 - m0) / 2, mono: m1, wall: Date.now() };
+            } finally { if (timer) clearTimeout(timer); }
+        };
+        const SOURCES = [
+            // firer.at (GitHub Pages): its Date header, which a game can only read if the site lets other sites
+            // see it (Access-Control-Expose-Headers: Date). It doesn't yet, so this is skipped quickly for now.
+            ['firer.at', 'https://firer.at/', async r => { const d = r.headers.get('date'); return d ? Date.parse(d) + 500 : NaN; }], // whole seconds: +0.5 s on average
+            // Public time servers that any website may ask (no key).
+            ['timeapi.io', 'https://timeapi.io/api/time/current/zone?timeZone=UTC', async r => { const j = await r.json(); return Date.parse(String(j.dateTime).slice(0, 23) + 'Z'); }],
+            ['utctime.app', 'https://utctime.app/api/now', async r => { const j = await r.json(); return Number(j.unix_ms); }],
+            ['timezone.io', 'https://worldtime.timezone.io/api/timezone/Etc/UTC', async r => { const j = await r.json(); return Date.parse(j.utc_datetime); }],
+            ['timeapi.io (again)', 'https://timeapi.io/api/time/current/zone?timeZone=UTC', async r => { const j = await r.json(); return Date.parse(String(j.dateTime).slice(0, 23) + 'Z'); }]
+        ];
+        const calibrate = async () => {
+            if (typeof fetch !== 'function') return false;
+            for (const [name, url, read] of SOURCES) {
+                try {
+                    const base = await ask(url, read);
+                    if (Math.abs(base.net - base.wall) > 30 * 24 * 3600 * 1000) throw new Error('implausible time');
+                    clock.base = base;
+                    clock.offset = base.net - base.wall;
+                    clock.synced = true;
+                    clock.source = name;
+                    console.log(`Internet time from ${name}: this device's clock is ${Math.round(-clock.offset)} ms off`);
+                    return true;
+                } catch (e) { console.warn(`Internet time from ${name} failed:`, e && e.message ? e.message : e); }
+            }
+            console.warn("No internet time: using this device's clock");
+            return false;
+        };
+        let checking = true; // one lookup at a time, the first one included
+        let failures = 0;
+        const lookup = async () => {
+            checking = true;
+            const was = clock.synced;
+            let ok = false;
+            try { ok = await calibrate(); } finally { checking = false; }
+            if (ok) failures = 0;
+            else {
+                clock.synced = false; // the old answer (if any) is dropped only now
+                // Asked again after 1, 2, 4... minutes, at most every 10, by a timer of its own.
+                failures++;
+                setTimeout(() => { if (!checking && !clock.synced) lookup(); }, Math.min(600000, 60000 * 2 ** (failures - 1)));
+            }
+            if (was || clock.synced) changed();
+            return ok;
+        };
+        clock.ready = lookup().then(ok => { if (!ok) changed(); return ok; });
+        // While it has the time, every minute: has the device's clock drifted from the steady clock?
+        setInterval(() => {
+            if (checking || !clock.synced) return;
+            const drift = Date.now() - (clock.base.wall + (mono() - clock.base.mono));
+            if (Math.abs(drift) >= 2000) lookup();
+        }, 60000);
+        return clock;
+    })();
+    // This device's steady clock (ms), for timing things locally: changing the device's clock doesn't move it.
+    const steadyNow = () => NET_TIME.mono();
+    const netNow = () => Math.round(NET_TIME.now());
+
+    // A time saved in the game state is internet time only if a copy of it is saved beside it under the same
+    // name plus "Net" (turnStartTime and turnStartTimeNet). setNetTime() writes both; a device without
+    // internet time writes null as the copy, and older versions don't write it at all, so their times don't
+    // match their copy and are timed the old way.
+    function setNetTime(obj, key, t = netNow()) {
+        obj[key] = t;
+        obj[key + 'Net'] = NET_TIME.synced ? t : null;
+        return t;
+    }
+    // The same as an object's fields, for building one: { ...netField('hostSince') }.
+    function netField(key, t = netNow()) {
+        return { [key]: t, [key + 'Net']: NET_TIME.synced ? t : null };
+    }
+    // Whether obj[key] was saved as internet time (and this device has it too).
+    function netSaved(obj, key) {
+        const t = obj ? obj[key] : 0;
+        return NET_TIME.synced && typeof t === 'number' && t > 0 && obj[key + 'Net'] === t;
+    }
+    // The last internet-time age read for each timer, and when (steady clock): if internet time is lost, the
+    // timer carries on from that age instead of from when this device first saw it.
+    const lastNetAge = new Map();
+    function netAge(k, age) {
+        lastNetAge.set(k, { age, at: steadyNow() });
+        if (lastNetAge.size > 200) lastNetAge.delete(lastNetAge.keys().next().value);
+        return age;
+    }
+    function keptAge(k, local) {
+        const n = lastNetAge.get(k);
+        return n ? n.age + (steadyNow() - n.at) : local;
+    }
+    // Age of a time saved in the game state (a turn's start, a disconnect, the host's start): by internet time
+    // when it was saved as one and this device has it, so every player and a new host agree; otherwise from
+    // when this device first saw it (ageOf).
+    function savedAge(obj, key, event = '') {
+        const t = obj ? obj[key] : 0;
+        const local = ageOf(t, event); // always started: a timer never read by internet time counts from here
+        return netSaved(obj, key) ? netAge(`${event}|${t}`, Math.max(0, netNow() - t)) : keptAge(`${event}|${t}`, local);
     }
 
     // --- Host ---
@@ -126,13 +269,37 @@
     // only that person takes over and saves it. The host has to be gone for HOST_GRACE_MS first, and
     // nobody takes over in their first HOST_GRACE_MS after loading, while the user list fills in.
     const HOST_GRACE_MS = 5000;
+    // A host who isn't seated in the game while others are playing hands over to the seated player with
+    // the lowest uid after HOST_AWAY_MS (unless the host is the space owner or an admin). Players who go
+    // AFK at the table are removed by the game's own timers, so an AFK host ends up here too.
+    const HOST_AWAY_MS = 3 * 60 * 1000;
+    // After any host change, only the space owner and admins can use CLAIM HOST for this long.
+    const HOST_CLAIM_COOLDOWN_MS = 2 * 60 * 1000;
+    const isStaff = uid => {
+        if (!uid) return false;
+        const owner = scene.space && scene.space.owner && String(scene.space.owner.uid);
+        const u = (scene.localUser && String(scene.localUser.uid) === String(uid)) ? scene.localUser : (scene.users || {})[uid];
+        return String(uid) === owner || !!(u && u.isSpaceAdmin);
+    };
     function hostFor(game) {
         const users = scene.users || {};
         const state = game.gameState;
         const host = state && state.currentHostUid;
-        const now = Date.now();
+        const now = steadyNow(); // local timers only (never compared with saved times)
+        const seated = Object.keys((state && state.players) || {}).filter(uid => users[uid]).sort();
+        // Local timers: when this host started, and since when they've been sitting out.
+        if (!game._hostWatch || game._hostWatch.uid !== host) game._hostWatch = { uid: host, since: now };
+        if (state && state.hostSince) ageOf(state.hostSince, `host:${host}`); // start its age on this device's clock (see hostChangeAge)
+        // Only time sitting out while a game is on counts (not lobby time).
+        const out = !!host && !!(state && state.gameStarted) && seated.length > 0 && !seated.includes(host) && !isStaff(host);
+        if (!out) game._hostOut = null;
+        else if (!game._hostOut || game._hostOut.uid !== host) game._hostOut = { uid: host, since: now };
         if (host && users[host]) {
             game._hostGone = null;
+            // The host keeps running the game until the replacement has saved itself as host, so
+            // there is never a gap with nobody hosting while the clients' timers disagree.
+            const local = scene.localUser && String(scene.localUser.uid);
+            if (game._hostOut && now - game._hostOut.since >= HOST_AWAY_MS && local !== String(host)) return seated[0];
             return host;
         }
         if (host) {
@@ -140,8 +307,10 @@
             const loadedAt = game.readyTime || now;
             if (now - game._hostGone.since < HOST_GRACE_MS || now - loadedAt < HOST_GRACE_MS) return host;
         }
-        const players = Object.keys((state && state.players) || {}).filter(uid => users[uid]).sort();
-        return players[0] || Object.keys(users).sort()[0] || null;
+        // No host saved yet: nobody is elected in the first HOST_GRACE_MS after loading either, while
+        // the user list and the saved state fill in.
+        if (!host && (!game.readyTime || now - game.readyTime < HOST_GRACE_MS)) return null;
+        return seated[0] || Object.keys(users).sort()[0] || null;
     }
 
     class UnoGame {
@@ -254,7 +423,7 @@
             this.sync();
 
             setInterval(() => this.tick(), 1000); // Renamed tickTimers to tick
-            this.readyTime = Date.now();
+            this.readyTime = steadyNow();
             distanceSwitch(this);
         }
 
@@ -403,7 +572,10 @@
             await actionsRow.Async();
             actionsRow.SetStyles({
                 display: 'flex',
+                width: '100%',
                 flexDirection: 'row',
+                flexWrap: 'wrap',
+                justifyContent: 'center',
                 marginBottom: '20px',
                 backgroundColor: 'rgba(0, 0, 0, 0)' // This should be fully transparent
             });
@@ -713,17 +885,19 @@
             await buttonsRow.Async();
             buttonsRow.SetStyles({
                 display: 'flex',
+                width: '100%',
                 flexDirection: 'row',
-                marginBottom: '20px',
+                flexWrap: 'wrap',
+                justifyContent: 'center',
                 backgroundColor: 'rgba(0, 0, 0, 0)',
                 paddingTop: '5px',
                 paddingBottom: '5px',
                 paddingLeft: '5px',
                 paddingRight: '5px',
                 marginTop: '5px',
-                marginBottom: '5px',
-                marginLeft: '5px',
-                marginRight: '5px'
+                marginBottom: '10px',
+                marginLeft: '0px',
+                marginRight: '0px'
             });
 
             const createBtn = async (parent, text, color, handler) => {
@@ -743,15 +917,15 @@
             this.ui.joinBtn = await createBtn(buttonsRow, "JOIN GAME", "#2196F3", () => this.sendAction("join-game"));
             this.ui.dealBtn = await createBtn(buttonsRow, "START GAME", "#4CAF50", () => this.sendAction("start-game"));
             this.ui.leaveBtn = await createBtn(buttonsRow, "LEAVE GAME", "#F44336", () => this.sendAction("leave-game"));
+            this.ui.addAIBtn = await createBtn(buttonsRow, "+ AI", "#6a1b9a", () => this.sendAction("add-ai", { at: Date.now(), id: AI_PREFIX + Math.random().toString(36).slice(2, 8) }));
+            this.ui.removeAIBtn = await createBtn(buttonsRow, "- AI", "#4a148c", () => this.sendAction("remove-ai", { at: Date.now() }));
+            this.ui.aiLevelBtn = await createBtn(buttonsRow, "AI: HARD", "#7b1fa2", () =>
+                this.sendAction("set-ai-level", { level: this.gameState && this.gameState.aiLevel === 'easy' ? 'hard' : 'easy' }));
             this.ui.muteBtn = await createBtn(buttonsRow, "🔊", "#607D8B", () => {
                 this.isMuted = !this.isMuted;
                 this.ui.muteBtn.text = this.isMuted ? "🔇" : "🔊";
             });
-            this.ui.claimHostBtn = await createBtn(buttonsRow, "CLAIM HOST", "#e69900", () => {
-                if (!this.isHost()) { // Only allow claiming if not already host
-                    this.updateState({ currentHostUid: scene.localUser.uid });
-                }
-            });
+            this.ui.claimHostBtn = await createBtn(buttonsRow, "CLAIM HOST", "#e69900", () => this.onHostButton(this.ui.claimHostBtn));
 
             const creditLabel = panel.CreateLabel(undefined, rootEl);
             await creditLabel.Async();
@@ -995,6 +1169,77 @@
         }
 
         // Helper to determine if local user is the host
+        // CLAIM HOST: the space owner and admins can always claim. Anyone else can claim when the host
+        // has left; or, once HOST_CLAIM_COOLDOWN_MS has passed since the last host change, when they're
+        // playing and the host isn't. (A host who sits out while others play also hands over on their
+        // own after HOST_AWAY_MS; see hostFor.)
+        // The host button: CLAIM HOST for others; for the host, GIVE UP HOST opens the host role so
+        // anyone can take it at once (no cooldown), and KEEP HOST closes it again. The host keeps
+        // running the game until someone takes over, so nothing stalls.
+        // The saved host, not just the client hostFor elects: a newly elected client hasn't taken over
+        // the role (or its open/closed setting) until it has saved itself as host.
+        isSavedHost() {
+            const state = this.gameState || {};
+            return !!scene.localUser && state.currentHostUid !== undefined && state.currentHostUid !== null &&
+                String(state.currentHostUid) === String(scene.localUser.uid);
+        }
+        onHostButton(button) {
+            const state = this.gameState || {};
+            if (this.isSavedHost()) {
+                this.setHostOpen(!state.hostOpen);
+            } else if (state.hostOpen || this.mayClaimHost(button)) {
+                this.takeHost();
+            }
+            this.updateHostButton(button);
+        }
+        updateHostButton(button) {
+            if (!button || Date.now() < (this._hostBtnMsgUntil || 0)) return;
+            const open = !!(this.gameState && this.gameState.hostOpen);
+            const text = this.isSavedHost() ? (open ? "KEEP HOST" : "GIVE UP HOST") : (open ? "TAKE HOST" : "CLAIM HOST");
+            if (button.text !== text) button.text = text;
+        }
+        takeHost() {
+            this.updateState({ currentHostUid: scene.localUser.uid, ...netField('hostSince'), hostOpen: false });
+        }
+        setHostOpen(open) {
+            this.updateState({ hostOpen: open });
+        }
+
+        mayClaimHost(button) {
+            const users = scene.users || {};
+            const state = this.gameState || {};
+            const host = state.currentHostUid;
+            const me = scene.localUser && String(scene.localUser.uid);
+            if (isStaff(me) || !host || !users[host] || state.hostOpen) return true;
+            const players = state.players || {};
+            let reason = null;
+            if (this.hostChangeAge(state, host) < HOST_CLAIM_COOLDOWN_MS) reason = "HOST JUST CHANGED";
+            else if (players[host]) reason = "HOST IS PLAYING";
+            else if (!players[me]) reason = "JOIN FIRST";
+            if (!reason) return true;
+            if (button) {
+                button.text = reason;
+                this._hostBtnMsgUntil = Date.now() + 2000;
+                setTimeout(() => this.updateHostButton(button), 2100);
+            }
+            return false;
+        }
+
+        // How long ago the host changed. Players' clocks can disagree, so it is counted on this device's
+        // clock from when this device saw the change (hostFor notes it every tick). Only the host change
+        // that was already there when this device loaded (a reload) uses hostSince, the writer's clock,
+        // as there is nothing else to go by. States saved before hostSince existed fall back to when this
+        // client saw the host.
+        hostChangeAge(state, host) {
+            if (!state.hostSince) return this._hostWatch && this._hostWatch.uid === host ? steadyNow() - this._hostWatch.since : Infinity;
+            const seen = savedAge(state, 'hostSince', `host:${host}`);
+            // Saved as internet time: every device counts the same age, so it needs no fallback.
+            if (netSaved(state, 'hostSince')) return seen;
+            // The same tenure as at load: the same host and the same hostSince.
+            // (not a time saved as internet time while this device has none: this device's clock can't read it)
+            return `${host}|${state.hostSince}` === this._initialHostSince && state.hostSinceNet !== state.hostSince ? Math.max(seen, Date.now() - state.hostSince) : seen;
+        }
+
         isHost() {
             if (!scene || !scene.localUser) return false;
             return hostFor(this) === scene.localUser.uid;
@@ -1017,7 +1262,7 @@
                 if (!player.isDisconnected) {
                     this.log(`User ${userId} left the space. Grace period started.`);
                     player.isDisconnected = true;
-                    player.disconnectTime = Date.now();
+                    setNetTime(player, 'disconnectTime');
                     this.updateState({ players: this.gameState.players });
                 }
             }
@@ -1037,6 +1282,9 @@
                 this.log("Error parsing game state from space:", error);
                 return;
             }
+            // The host tenure in the first state this device reads (none, if it has no host): only that
+            // one predates this device, so only it may use the writer's clock (see hostChangeAge).
+            if (this._initialHostSince === undefined) this._initialHostSince = (newGameState && newGameState.currentHostUid && newGameState.hostSince) ? `${newGameState.currentHostUid}|${newGameState.hostSince}` : null;
 
             if (!newGameState) {
                 // If no state exists in space, initialize a default local state
@@ -1121,6 +1369,7 @@
                 delete this.gameState._triggerSound;
             }
 
+
             scene.SetPublicSpaceProps({ [this.stateKey]: JSON.stringify(this.gameState) }); // Changed STATE_KEY to this.stateKey
             this.sync(); // Sync immediately after updating the space state
         }
@@ -1161,8 +1410,25 @@
                     delete updated._triggerSound;
                 }
                 // Only update if logic applied changes
+                // The last few actions' ids stay in the state (later writes keep them), so we can
+                // tell whether ours is in there even after someone else has acted.
+                const actionId = Math.random().toString(36).slice(2, 9);
+                updated.recentActionIds = [...(updated.recentActionIds || []).slice(-9), actionId];
                 await scene.SetPublicSpaceProps({ [this.stateKey]: JSON.stringify(updated) });
                 this.sync(); // Sync immediately after updating the space state
+                // Everyone writes the whole state, so two writes at the same moment can lose one of
+                // them (say a player calls UNO while another plays). Check ours landed; if another
+                // write replaced it, apply the action again to the newer state.
+                const attempt = (data && data._attempt) || 0;
+                if (attempt < 4) {
+                    await new Promise(r => setTimeout(r, 400));
+                    const now = scene.spaceState.public[this.stateKey] || '';
+                    if (!now.includes(`"${actionId}"`)) {
+                        this.log(`Action ${action} was overwritten, sending again (attempt ${attempt + 1})`);
+                        await new Promise(r => setTimeout(r, 100 + Math.random() * 300));
+                        return this.sendAction(action, { ...data, _attempt: attempt + 1 }, senderUid);
+                    }
+                }
             }
         }
 
@@ -1195,9 +1461,47 @@
             const player = state.players[userId];
 
             switch (action) {
+                case "set-ai-level":
+                    if (state.currentHostUid === userId && ['easy', 'hard'].includes(data.level)) state.aiLevel = data.level;
+                    break;
+                case "add-ai":
+                    // The id is chosen once per press, so a retry of a write that did land adds no second AI.
+                    if (state.currentHostUid === userId && (!state.gameStarted || state.winner) &&
+                        !(data && data.id && state.players[data.id])) {
+                        const taken = new Set(Object.values(state.players).map(p => p.name));
+                        let n = 1;
+                        while (taken.has(`AI ${n}`)) n++;
+                        const newId = (data && typeof data.id === 'string' && isAIId(data.id)) ? data.id : AI_PREFIX + Math.random().toString(36).slice(2, 8);
+                        if (this.seatPlayer(state, newId, `AI ${n}`)) this.triggerSound(state, "join");
+                    }
+                    break;
+                case "remove-ai": {
+                    const ais = Object.keys(state.players).filter(isAIId);
+                    const aiId = ais[ais.length - 1];
+                    if (state.currentHostUid === userId && aiId) {
+                        state = this.applyGameLogic(state, "leave-game", aiId, state.players[aiId].name, {}) || state;
+                        if (state.leftPlayers) delete state.leftPlayers[aiId];
+                    }
+                    break;
+                }
                 case "join-game": {
                     if (!state.queue) state.queue = [];
                     const queued = state.queue.some(q => q.id === userId);
+                    const aiSeat = Object.keys(state.players).find(isAIId);
+                    if (!player && !queued && aiSeat && Object.keys(state.players).length + state.queue.length >= MAX_PLAYERS) {
+                        // Table full: take over an AI's seat (its hand, its turn, anything it was choosing).
+                        const ai = state.players[aiSeat];
+                        delete state.players[aiSeat];
+                        state.players[userId] = { ...ai, id: userId, name: userName };
+                        for (const k of ['currentPlayerId', 'awaitingColorChoice', 'awaitingSevenSwapChoice']) {
+                            if (state[k] === aiSeat) state[k] = userId;
+                        }
+                        if (state.winner === aiSeat) state.winner = userId;
+                        // A 7-0 swap dialog opened before this may still name the AI: it means this seat now.
+                        state.seatTakeovers = { ...(state.seatTakeovers || {}), [aiSeat]: userId };
+                        this.triggerSound(state, "join");
+                        break;
+                    }
                     if (!player && !queued) {
                         if (state.gameStarted) {
                             // A game is being played: wait in the queue and sit down when it ends.
@@ -1262,6 +1566,7 @@
                     const isHostSender = state.currentHostUid === userId;
                     if (isHostSender && (!state.gameStarted || state.winner) && Object.keys(state.players).length >= 2) {
                         state = this.initializeNewGame(state);
+                        state.seatTakeovers = {};
                         this.triggerSound(state, "start");
                     }
                     break;
@@ -1318,7 +1623,7 @@
                         if (state.pendingDraw > 0) {
                             this.drawCardsForPlayer(state, userId, state.pendingDraw);
                             state.pendingDraw = 0;
-                            state.turnStartTime = Date.now();
+                            setNetTime(state, 'turnStartTime');
                             this.nextTurn(state, userId);
                             this.triggerSound(state, "draw_card");
                         } else if (state.houseRules && state.houseRules.drawToPlay) {
@@ -1337,7 +1642,7 @@
                                     break;
                                 }
                             }
-                            state.turnStartTime = Date.now();
+                            setNetTime(state, 'turnStartTime');
                             if (drawnPlayable) {
                                 this.executeCardPlay(state, player, userId, drawnPlayable);
                             } else {
@@ -1350,7 +1655,7 @@
                             // Force Play: draw 1 card, auto-play if playable
                             const handSizeBefore = player.hand.length;
                             this.drawCardsForPlayer(state, userId, 1);
-                            state.turnStartTime = Date.now();
+                            setNetTime(state, 'turnStartTime');
                             if (player.hand.length > handSizeBefore) {
                                 const drawnCard = player.hand[player.hand.length - 1];
                                 if (this.isValidPlay(drawnCard, state.currentCard, 0, state.houseRules)) {
@@ -1361,6 +1666,9 @@
                                     player.hasDrawnThisTurn = true;
                                     this.triggerSound(state, "draw_card");
                                 }
+                            } else {
+                                // Nothing left to draw: let them pass (the AI passes next), as a normal draw does.
+                                player.hasDrawnThisTurn = true;
                             }
                         } else {
                             // Default: draw 1 card, allow play or pass
@@ -1369,7 +1677,7 @@
                             if (player.hand.length > handSizeBefore) {
                                 player.lastDrawnCardId = player.hand[player.hand.length - 1].id;
                             }
-                            state.turnStartTime = Date.now();
+                            setNetTime(state, 'turnStartTime');
                             player.hasDrawnThisTurn = true;
                             this.triggerSound(state, "draw_card");
                         }
@@ -1380,7 +1688,7 @@
                     // Issue C fix: also guard against awaitingSevenSwapChoice
                     if (player && state.currentPlayerId === userId && !state.winner && !state.awaitingColorChoice && !state.awaitingSevenSwapChoice && player.hasDrawnThisTurn) {
                         player.hasDrawnThisTurn = false;
-                        state.turnStartTime = Date.now();
+                        setNetTime(state, 'turnStartTime');
                         this.nextTurn(state, userId);
                         this.triggerSound(state, "pass");
                     } else {
@@ -1400,7 +1708,7 @@
                         state.lastPlayedWildCard.chosenColor = data.chosenColor;
                         state.currentCard = state.lastPlayedWildCard;
                         this.applyCardEffect(state, state.currentCard);
-                        state.turnStartTime = Date.now();
+                        setNetTime(state, 'turnStartTime');
 
                         if (player.hand.length === 0 && (!state.houseRules || state.houseRules.autoUnoPenalty !== false)) {
                             if (!player.hasCalledUno) {
@@ -1426,6 +1734,9 @@
                 }
                 case "choose-seven-swap": {
                     // 7-0 rule: player who played a 7 chooses who to swap hands with
+                    if (data && data.targetPlayerId && !state.players[data.targetPlayerId] && state.seatTakeovers && state.seatTakeovers[data.targetPlayerId]) {
+                        data = { ...data, targetPlayerId: state.seatTakeovers[data.targetPlayerId] };
+                    }
                     if (state.awaitingSevenSwapChoice === userId && data.targetPlayerId && state.players[data.targetPlayerId]) {
                         // Prevent self-swap exploit
                         if (data.targetPlayerId === userId) {
@@ -1439,7 +1750,7 @@
                         swapTarget.hand = tempHand;
 
                         state.awaitingSevenSwapChoice = null;
-                        state.turnStartTime = Date.now();
+                        setNetTime(state, 'turnStartTime');
 
                         // Issue B fix: Only check UNO penalty for the initiator (the one who played the 7).
                         // The swap target did NOT play a card — they were passively swapped into 0 cards,
@@ -1538,7 +1849,7 @@
                     break;
             }
 
-            state.lastAction = { action, userId, data, timestamp: Date.now() };
+            state.lastAction = { action, userId, data, timestamp: netNow() };
             return state;
         }
 
@@ -1546,7 +1857,7 @@
         rememberSeat(state, player) {
             if (!player) return;
             if (!state.leftPlayers) state.leftPlayers = {};
-            state.leftPlayers[player.id] = { position: player.position, timestamp: Date.now() };
+            state.leftPlayers[player.id] = { position: player.position, timestamp: netNow() };
         }
 
         // Gives a seat to a player: the one they had before if they left within 10 minutes and it's
@@ -1558,7 +1869,7 @@
 
             if (state.leftPlayers) {
                 // Forget seats older than 10 minutes
-                const tenMinutesAgo = Date.now() - 600000;
+                const tenMinutesAgo = netNow() - 600000;
                 for (const uid of Object.keys(state.leftPlayers)) {
                     if (state.leftPlayers[uid].timestamp < tenMinutesAgo) delete state.leftPlayers[uid];
                 }
@@ -1644,7 +1955,7 @@
             state.discardPile.push(firstCard);
 
             state.currentPlayerId = playerIds[0]; // First player starts
-            state.turnStartTime = Date.now(); // Start timer for the first player
+            setNetTime(state, 'turnStartTime'); // Start timer for the first player
             return state;
         }
 
@@ -1731,7 +2042,7 @@
             state.discardPile.push(cardToPlay);
             playingPlayer.hasDrawnThisTurn = false;
             playingPlayer.lastDrawnCardId = null;
-            state.turnStartTime = Date.now();
+            setNetTime(state, 'turnStartTime');
 
             if (cardToPlay.type === "wild" || cardToPlay.type === "wild_draw_4") {
                 state.awaitingColorChoice = playingUserId;
@@ -1889,7 +2200,7 @@
                 if (state.players[state.currentPlayerId]) {
                     state.players[state.currentPlayerId].hasDrawnThisTurn = false;
                 }
-                state.turnStartTime = Date.now(); // Start timer for the new current player
+                setNetTime(state, 'turnStartTime'); // Start timer for the new current player
                 return; // Turn set to first player, no further advancement needed for this call
             }
 
@@ -1938,7 +2249,7 @@
                 }
             }
 
-            state.turnStartTime = Date.now(); // Start timer for the new current player
+            setNetTime(state, 'turnStartTime'); // Start timer for the new current player
         }
 
         triggerSound(state, name) {
@@ -1982,6 +2293,7 @@
         }
 
         updateUI() {
+            this.updateHostButton(this.ui.claimHostBtn);
             if (this.culled) return;
             if (!this.gameState || !this.gameState.players || !scene.localUser) return;
             const players = this.gameState.players;
@@ -1997,12 +2309,19 @@
 
             // Update Central Hub. During a game, JOIN puts you in the queue for the next one.
             const hasRoom = numPlayers + queue.length < MAX_PLAYERS;
-            this.ui.joinBtn.text = this.gameState.gameStarted ? "JOIN NEXT GAME" : "JOIN GAME";
-            this.ui.joinBtn.SetStyles({ display: (!isPlaying && !isQueued && hasRoom) ? 'flex' : 'none' });
+            const numAI = Object.keys(players).filter(isAIId).length;
+            const takesAISeat = !hasRoom && numAI > 0; // a full table with an AI: joining takes its seat now
+            this.ui.joinBtn.text = this.gameState.gameStarted && !takesAISeat ? "JOIN NEXT GAME" : "JOIN GAME";
+            this.ui.joinBtn.SetStyles({ display: (!isPlaying && !isQueued && (hasRoom || takesAISeat)) ? 'flex' : 'none' });
+            const between = !this.gameState.gameStarted || !!this.gameState.winner;
+            this.ui.addAIBtn.SetStyles({ display: userIsHost && between && hasRoom ? 'flex' : 'none' });
+            this.ui.removeAIBtn.SetStyles({ display: userIsHost && numAI > 0 ? 'flex' : 'none' });
+            this.ui.aiLevelBtn.text = this.gameState.aiLevel === 'easy' ? "AI: EASY" : "AI: HARD";
+            this.ui.aiLevelBtn.SetStyles({ display: userIsHost && numAI > 0 ? 'flex' : 'none' });
             this.ui.leaveBtn.text = isQueued ? "LEAVE QUEUE" : "LEAVE GAME";
             this.ui.leaveBtn.SetStyles({ display: (isPlaying || isQueued) ? 'flex' : 'none' });
             this.ui.creditLabel.SetStyles({ display: isPlaying ? 'none' : 'flex' });
-            this.ui.claimHostBtn.SetStyles({ display: userIsHost ? 'none' : 'flex' }); // Show claim host button if not host
+            this.ui.claimHostBtn.SetStyles({ display: 'flex' }); // CLAIM/TAKE HOST for others, GIVE UP/KEEP HOST for the host
 
             const minPlayers = 2; // Uno needs at least 2 players
 
@@ -2317,7 +2636,7 @@
 
             let secondsLeft = null;
             if (state.turnStartTime) {
-                secondsLeft = Math.max(0, Math.ceil(((state.turnDuration || TURN_DURATION) - ageOf(state.turnStartTime)) / 1000));
+                secondsLeft = Math.max(0, Math.ceil(((state.turnDuration || TURN_DURATION) - savedAge(state, 'turnStartTime')) / 1000));
                 text += ` - ${secondsLeft}s`;
             }
             return { text, isLocal, secondsLeft };
@@ -2349,10 +2668,10 @@
                 const playerAtPos = Object.values(players).find(p => p.position === i);
 
                 if (playerAtPos && this.gameState.gameStarted && this.gameState.currentPlayerId === playerAtPos.id && this.gameState.turnStartTime) {
-                    const timeLeft = Math.max(0, Math.ceil((this.gameState.turnDuration - ageOf(this.gameState.turnStartTime)) / 1000));
+                    const timeLeft = Math.max(0, Math.ceil((this.gameState.turnDuration - savedAge(this.gameState, 'turnStartTime')) / 1000));
                     slice.timerText.text = `(${timeLeft}s)`;
                 } else if (playerAtPos && playerAtPos.isDisconnected && playerAtPos.disconnectTime) {
-                    const timeLeft = Math.max(0, Math.ceil((DISCONNECT_TIMEOUT_MS - ageOf(playerAtPos.disconnectTime)) / 1000));
+                    const timeLeft = Math.max(0, Math.ceil((DISCONNECT_TIMEOUT_MS - savedAge(playerAtPos, 'disconnectTime')) / 1000));
                     slice.timerText.text = `(Disc: ${timeLeft}s)`;
                 } else {
                     slice.timerText.text = "";
@@ -2380,12 +2699,15 @@
             if (this.gameState.currentHostUid !== scene.localUser.uid) {
                 this.log(`Taking over as host from ${this.gameState.currentHostUid || 'nobody'}.`);
                 this.gameState.currentHostUid = scene.localUser.uid;
+                setNetTime(this.gameState, 'hostSince');
+                this.gameState.hostOpen = false;
                 stateChanged = true;
             }
 
             // Handle disconnected players and automatic timeouts
             for (const userId in this.gameState.players) {
                 const player = this.gameState.players[userId];
+                if (isAIId(userId)) continue; // AI players never disconnect
                 const isPresent = !!scene.users[userId];
 
                 if (isPresent && player.isDisconnected) {
@@ -2398,9 +2720,9 @@
                     // Player just became absent, start grace period
                     this.log(`Player ${userId} detected as gone, starting grace period.`);
                     player.isDisconnected = true;
-                    player.disconnectTime = now;
+                    setNetTime(player, 'disconnectTime');
                     stateChanged = true;
-                } else if (player.isDisconnected && player.disconnectTime && (ageOf(player.disconnectTime) >= DISCONNECT_TIMEOUT_MS)) {
+                } else if (player.isDisconnected && player.disconnectTime && (savedAge(player, 'disconnectTime') >= DISCONNECT_TIMEOUT_MS)) {
                     // Player's grace period expired
                     this.log(`Player ${userId} grace period expired. Removing.`);
                     const wasInitiallyDisconnected = this.playersInitiallyLoaded.hasOwnProperty(userId) && this.playersInitiallyLoaded[userId];
@@ -2411,7 +2733,7 @@
 
             // Turn timer logic
             if (this.gameState.gameStarted && this.gameState.currentPlayerId && this.gameState.turnStartTime) {
-                const timeElapsed = ageOf(this.gameState.turnStartTime);
+                const timeElapsed = savedAge(this.gameState, 'turnStartTime');
 
                 if (timeElapsed >= this.gameState.turnDuration) {
                     this.log(`Player ${this.gameState.currentPlayerId} timed out!`);
@@ -2429,9 +2751,76 @@
                 if (JSON.stringify([this.gameState.queue, Object.keys(this.gameState.players)]) !== before) stateChanged = true;
             }
 
+            if (this.driveAI(this.gameState)) stateChanged = true;
+
             if (stateChanged) {
                 this.updateState({});
             }
+        }
+
+        // Host: plays one step for an AI player whose move it is, a moment after it becomes its move.
+        // True if the state changed.
+        driveAI(state) {
+            if (!state.gameStarted || state.winner) return false;
+            const aiId = [state.awaitingColorChoice, state.awaitingSevenSwapChoice, state.currentPlayerId].find(isAIId);
+            if (!aiId || !state.players[aiId]) { this._aiStep = null; return false; }
+            // Wait 1-2 seconds from when this step first came up, so people can follow it.
+            const step = `${aiId}|${state.currentCard && state.currentCard.id}|${state.awaitingColorChoice}|${state.awaitingSevenSwapChoice}|${state.players[aiId].hand.length}`;
+            if (!this._aiStep || this._aiStep.key !== step) this._aiStep = { key: step, at: Date.now() + 1000 + Math.random() * 1000 };
+            if (Date.now() < this._aiStep.at) return false;
+            this._aiStep = null;
+
+            const me = state.players[aiId];
+            const hard = state.aiLevel !== 'easy';
+            const colors = ["red", "green", "blue", "yellow"];
+            // The colour it holds most of (ignoring wilds); random on easy.
+            const bestColor = () => {
+                if (!hard) return colors[Math.floor(Math.random() * 4)];
+                const count = { red: 0, green: 0, blue: 0, yellow: 0 };
+                for (const c of me.hand) if (count[c.color] !== undefined) count[c.color]++;
+                return colors.reduce((a, b) => count[b] > count[a] ? b : a, colors[Math.floor(Math.random() * 4)]);
+            };
+            const act = (action, data = {}) => !!this.applyGameLogic(state, action, aiId, me.name, data);
+
+            if (state.awaitingColorChoice === aiId) return act("choose-wild-color", { chosenColor: bestColor() });
+            if (state.awaitingSevenSwapChoice === aiId) {
+                const others = Object.values(state.players).filter(p => p.id !== aiId);
+                others.sort((a, b) => a.hand.length - b.hand.length);
+                const target = hard ? others[0] : others[Math.floor(Math.random() * others.length)];
+                return act("choose-seven-swap", { targetPlayerId: target.id });
+            }
+            if (state.currentPlayerId !== aiId || state.awaitingColorChoice || state.awaitingSevenSwapChoice) return false;
+
+            const rules = state.houseRules || {};
+            let playable = me.hand.filter(c => this.isValidPlay(c, state.currentCard, state.pendingDraw, rules));
+            if (me.hasDrawnThisTurn && rules.playAnyAfterDraw === false) playable = playable.filter(c => c.id === me.lastDrawnCardId);
+            // UNO is called before playing the second-to-last (or last) card. Decided before drawing too,
+            // because Draw-to-Play and Force Play can play the drawn card straight away, leaving no
+            // chance to call it afterwards.
+            // A step of its own, saved before the card is played, so its sound isn't replaced by the play's.
+            if (me.hand.length <= 2 && !me.hasCalledUno && (hard || Math.random() < 0.6) && act("call-uno")) return true;
+            if (!playable.length) return act(me.hasDrawnThisTurn ? "pass-turn" : "draw-card");
+
+            let card;
+            if (!hard) {
+                card = playable[Math.floor(Math.random() * playable.length)];
+            } else {
+                // Next player in turn order, to see whether they are close to going out.
+                const order = Object.values(state.players).sort((a, b) => a.position - b.position).map(p => p.id);
+                const nextId = order[(order.indexOf(aiId) + state.direction + order.length) % order.length];
+                const nextClose = state.players[nextId] && state.players[nextId].hand.length <= 2;
+                const count = {};
+                for (const c of me.hand) count[c.color] = (count[c.color] || 0) + 1;
+                const score = c => {
+                    if (c.type === "wild_draw_4") return nextClose ? 50 : -30;
+                    if (c.type === "wild") return -20;
+                    let v = (count[c.color] || 0) * 3;
+                    if (c.type === "action") v += nextClose ? 25 : 2;
+                    return v + Math.random();
+                };
+                card = playable.reduce((a, b) => score(b) > score(a) ? b : a);
+            }
+            return act("play-card", { cardId: card.id });
         }
     }
 
