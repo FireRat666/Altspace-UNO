@@ -275,11 +275,12 @@
     const HOST_AWAY_MS = 3 * 60 * 1000;
     // After any host change, only the space owner and admins can use CLAIM HOST for this long.
     const HOST_CLAIM_COOLDOWN_MS = 2 * 60 * 1000;
-    const isStaff = uid => {
+    const isStaff = (uid, state) => {
         if (!uid) return false;
         const owner = scene.space && scene.space.owner && String(scene.space.owner.uid);
-        const u = (scene.localUser && String(scene.localUser.uid) === String(uid)) ? scene.localUser : (scene.users || {})[uid];
-        return String(uid) === owner || !!(u && u.isSpaceAdmin);
+        if (String(uid) === owner) return true;
+        if (scene.localUser && String(scene.localUser.uid) === String(uid)) return !!scene.localUser.isSpaceAdmin;
+        return state?.currentHostUid === uid && state.hostIsAdmin === true;
     };
     function hostFor(game) {
         const users = scene.users || {};
@@ -291,7 +292,9 @@
         if (!game._hostWatch || game._hostWatch.uid !== host) game._hostWatch = { uid: host, since: now };
         if (state && state.hostSince) ageOf(state.hostSince, `host:${host}`); // start its age on this device's clock (see hostChangeAge)
         // Only time sitting out while a game is on counts (not lobby time).
-        const out = !!host && !!(state && state.gameStarted) && seated.length > 0 && !seated.includes(host) && !isStaff(host);
+        // Wait for hosts of older games to publish their local admin status.
+        const out = !!host && state.gameStarted && seated.length > 0 && !seated.includes(host) &&
+            typeof state.hostIsAdmin === "boolean" && !isStaff(host, state);
         if (!out) game._hostOut = null;
         else if (!game._hostOut || game._hostOut.uid !== host) game._hostOut = { uid: host, since: now };
         if (host && users[host]) {
@@ -1199,7 +1202,7 @@
             if (button.text !== text) button.text = text;
         }
         takeHost() {
-            this.updateState({ currentHostUid: scene.localUser.uid, ...netField('hostSince'), hostOpen: false });
+            this.updateState({ currentHostUid: scene.localUser.uid, hostIsAdmin: !!scene.localUser.isSpaceAdmin, ...netField('hostSince'), hostOpen: false });
         }
         setHostOpen(open) {
             this.updateState({ hostOpen: open });
@@ -1825,8 +1828,8 @@
                         delete state.players[timedOutPlayerId];
                         // Preserving seat positions by not reassigning them on timeout
 
-                        // If the timed out player was the host, reassign host
-                        if (state.currentHostUid === timedOutPlayerId) {
+                        // Reassign a timed-out host unless staff are exempt
+                        if (state.currentHostUid === timedOutPlayerId && !isStaff(timedOutPlayerId, state)) {
                             state.currentHostUid = null; // driveHostLogic will reassign
                         }
 
@@ -2704,6 +2707,12 @@
                 stateChanged = true;
             }
 
+            const hostIsAdmin = !!scene.localUser.isSpaceAdmin;
+            if (this.gameState.hostIsAdmin !== hostIsAdmin) {
+                this.gameState.hostIsAdmin = hostIsAdmin;
+                stateChanged = true;
+            }
+
             // Handle disconnected players and automatic timeouts
             for (const userId in this.gameState.players) {
                 const player = this.gameState.players[userId];
@@ -2798,7 +2807,7 @@
             // because Draw-to-Play and Force Play can play the drawn card straight away, leaving no
             // chance to call it afterwards.
             // A step of its own, saved before the card is played, so its sound isn't replaced by the play's.
-            if (me.hand.length <= 2 && !me.hasCalledUno && (hard || Math.random() < 0.6) && act("call-uno")) return true;
+            if (me.hand.length > 0 && me.hand.length <= 2 && !me.hasCalledUno && (hard || Math.random() < 0.6) && act("call-uno")) return true;
             if (!playable.length) return act(me.hasDrawnThisTurn ? "pass-turn" : "draw-card");
 
             let card;
