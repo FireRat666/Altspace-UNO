@@ -1228,19 +1228,17 @@
             return false;
         }
 
-        // How long ago the host changed. Players' clocks can disagree, so it is counted on this device's
-        // clock from when this device saw the change (hostFor notes it every tick). Only the host change
-        // that was already there when this device loaded (a reload) uses hostSince, the writer's clock,
-        // as there is nothing else to go by. States saved before hostSince existed fall back to when this
-        // client saw the host.
+        // How long ago the host changed: by internet time when hostSince was saved as one, else on this device's
+        // clock from when this device saw the change (hostFor notes it every tick), as players' clocks can
+        // disagree. States saved before hostSince existed fall back to when this client saw the host.
         hostChangeAge(state, host) {
             if (!state.hostSince) return this._hostWatch && this._hostWatch.uid === host ? steadyNow() - this._hostWatch.since : Infinity;
             const seen = savedAge(state, 'hostSince', `host:${host}`);
             // Saved as internet time: every device counts the same age, so it needs no fallback.
             if (netSaved(state, 'hostSince')) return seen;
-            // The same tenure as at load: the same host and the same hostSince.
-            // (not a time saved as internet time while this device has none: this device's clock can't read it)
-            return `${host}|${state.hostSince}` === this._initialHostSince && state.hostSinceNet !== state.hostSince ? Math.max(seen, Date.now() - state.hostSince) : seen;
+            // Else from when this device first saw it (on the steady clock), also for the tenure already there when
+            // this device loaded: the writer's clock can't be compared with this one.
+            return seen;
         }
 
         isHost() {
@@ -1288,6 +1286,8 @@
             // The host tenure in the first state this device reads (none, if it has no host): only that
             // one predates this device, so only it may use the writer's clock (see hostChangeAge).
             if (this._initialHostSince === undefined) this._initialHostSince = (newGameState && newGameState.currentHostUid && newGameState.hostSince) ? `${newGameState.currentHostUid}|${newGameState.hostSince}` : null;
+            // Remembered seats are aged from when this device first saw them (or by internet time): see seatPlayer.
+            if (newGameState && newGameState.leftPlayers) for (const [uid, lp] of Object.entries(newGameState.leftPlayers)) if (lp) savedAge(lp, 'timestamp', `left:${uid}`);
 
             if (!newGameState) {
                 // If no state exists in space, initialize a default local state
@@ -1400,6 +1400,15 @@
                 currentSpaceState = this.getDefaultState(); // Use getDefaultState
             }
 
+            // One id for the action and all its retries: a retry finding it in the state (the write did land,
+            // it just showed up late) applies nothing again (e.g. a second draw).
+            if (data && data._actionId && (currentSpaceState.recentActionIds || []).includes(data._actionId)) return;
+            // - AI removes the AI that was last when it was pressed; a retry never picks another one.
+            if (action === "remove-ai" && !(data && data.target)) {
+                const ais = Object.keys(currentSpaceState.players || {}).filter(isAIId);
+                data = { ...data, target: ais[ais.length - 1] || null };
+            }
+
             // Create a deep copy to modify
             let newState = JSON.parse(JSON.stringify(currentSpaceState));
 
@@ -1415,7 +1424,7 @@
                 // Only update if logic applied changes
                 // The last few actions' ids stay in the state (later writes keep them), so we can
                 // tell whether ours is in there even after someone else has acted.
-                const actionId = Math.random().toString(36).slice(2, 9);
+                const actionId = (data && data._actionId) || Math.random().toString(36).slice(2, 9);
                 updated.recentActionIds = [...(updated.recentActionIds || []).slice(-9), actionId];
                 await scene.SetPublicSpaceProps({ [this.stateKey]: JSON.stringify(updated) });
                 this.sync(); // Sync immediately after updating the space state
@@ -1429,7 +1438,7 @@
                     if (!now.includes(`"${actionId}"`)) {
                         this.log(`Action ${action} was overwritten, sending again (attempt ${attempt + 1})`);
                         await new Promise(r => setTimeout(r, 100 + Math.random() * 300));
-                        return this.sendAction(action, { ...data, _attempt: attempt + 1 }, senderUid);
+                        return this.sendAction(action, { ...data, _attempt: attempt + 1, _actionId: actionId }, senderUid);
                     }
                 }
             }
@@ -1480,7 +1489,8 @@
                     break;
                 case "remove-ai": {
                     const ais = Object.keys(state.players).filter(isAIId);
-                    const aiId = ais[ais.length - 1];
+                    // (the AI named when it was pressed: nothing if it has gone, e.g. someone took its seat)
+                    const aiId = data && 'target' in data ? (ais.includes(data.target) ? data.target : null) : ais[ais.length - 1];
                     if (state.currentHostUid === userId && aiId) {
                         state = this.applyGameLogic(state, "leave-game", aiId, state.players[aiId].name, {}) || state;
                         if (state.leftPlayers) delete state.leftPlayers[aiId];
@@ -1860,7 +1870,8 @@
         rememberSeat(state, player) {
             if (!player) return;
             if (!state.leftPlayers) state.leftPlayers = {};
-            state.leftPlayers[player.id] = { position: player.position, timestamp: netNow() };
+            // (timestamp saved with its internet-time copy, so it is only read as internet time if it was one)
+            state.leftPlayers[player.id] = { position: player.position, ...netField('timestamp') };
         }
 
         // Gives a seat to a player: the one they had before if they left within 10 minutes and it's
@@ -1871,10 +1882,11 @@
             let availablePos = -1;
 
             if (state.leftPlayers) {
-                // Forget seats older than 10 minutes
-                const tenMinutesAgo = netNow() - 600000;
+                // Forget seats older than 10 minutes (by internet time when saved with it, else from when this
+                // device first saw them)
                 for (const uid of Object.keys(state.leftPlayers)) {
-                    if (state.leftPlayers[uid].timestamp < tenMinutesAgo) delete state.leftPlayers[uid];
+                    const lp = state.leftPlayers[uid];
+                    if (!lp || savedAge(lp, 'timestamp', `left:${uid}`) > 600000) delete state.leftPlayers[uid];
                 }
                 const remembered = state.leftPlayers[userId];
                 if (remembered && !usedPositions.includes(remembered.position)) availablePos = remembered.position;
