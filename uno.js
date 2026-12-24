@@ -1617,6 +1617,7 @@
                     if (state.queue) state.queue = state.queue.filter(q => q.id !== userId);
                     if (player) {
                         this.log(`Player ${userId} is leaving the game.`);
+                        const facingDraw = state.awaitingColorChoice !== userId; // (a +4 of their own, still to get its colour, stays for the next player)
 
                         // If the leaving player was awaiting a wild color choice, resolve it with a random color
                         if (state.awaitingColorChoice === userId && state.lastPlayedWildCard) {
@@ -1635,7 +1636,9 @@
                         }
 
                         // If the leaving player was the current player, advance turn before deleting
+                        // (a +2/+4 they were facing goes with them, as on a timeout: the next player doesn't draw it)
                         if (state.currentPlayerId === userId) {
+                            if (facingDraw) state.pendingDraw = 0;
                             this.nextTurn(state, userId);
                         }
                         this.rememberSeat(state, player);
@@ -2164,6 +2167,12 @@
                             }
                             playingPlayer.hasCalledUno = false;
                         }
+                        // A 7 that was the last card wins: there is no hand left to swap (the other player would
+                        // get the empty hand, and the win).
+                        if (playingPlayer.hand.length === 0) {
+                            this.declareWinner(state, playingUserId);
+                            return;
+                        }
                         state.awaitingSevenSwapChoice = playingUserId;
                         this.triggerSound(state, "play_card");
                         return; // Suspend turn — awaiting swap choice
@@ -2171,7 +2180,8 @@
                 }
 
                 // 7-0 rule: playing a 0 triggers hand rotation
-                if (state.houseRules && state.houseRules.sevenZero && cardToPlay.value === "0") {
+                // (not on the last card: that wins, and its empty hand would go on to the next player)
+                if (state.houseRules && state.houseRules.sevenZero && cardToPlay.value === "0" && playingPlayer.hand.length > 0) {
                     this.rotateHands(state);
                 }
 
