@@ -2440,8 +2440,9 @@
                     this.drawCardsForPlayer(state, previousPlayerId, 2);
                 }
             }
-            // Reset hasCalledUno for the previous player after checking (if not skipping check)
-            if (previousPlayer && !skipUnoCheck) {
+            // The call counts for as long as they are down to one card, so it isn't needed again before the
+            // last card is played. Any other hand size (if not skipping the check): the next one needs its own call.
+            if (previousPlayer && !skipUnoCheck && previousPlayer.hand.length !== 1) {
                 previousPlayer.hasCalledUno = false;
             }
 
