@@ -3,7 +3,7 @@
     let currentScript = document.currentScript;
 
     const MAX_PLAYERS = 10; // Uno typically 2-10 players
-    const MAX_HAND_CARDS = 20; // Uno can have many cards in hand
+    const MAX_HAND_CARDS = 20; // cards shown at once; a bigger hand gets a MORE CARDS button
     const TURN_DURATION = 90 * 1000; // 90 seconds in milliseconds
     const DISCONNECT_TIMEOUT_MS = 45000; // 45 seconds grace period
     // --- AI players ---
@@ -15,6 +15,9 @@
     //         next player with skips and draws when they are close to winning, and always calls UNO
     const AI_PREFIX = 'ai-';
     const isAIId = uid => typeof uid === 'string' && uid.startsWith(AI_PREFIX);
+
+    // A player's name as shown: without rich-text tags or line breaks, which upset the panels.
+    const cleanName = n => String(n === undefined || n === null ? '' : n).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim() || 'Player';
 
     // --- Hearing distance ---
     // Sounds fade with the local player's distance from the game: full volume within `near` metres,
@@ -187,6 +190,7 @@
         game.root = null;
         game.isConfirmationDialogOpen = false;
         game.confirmCallback = null;
+        game.confirmState = null;
         if (game.onTableDeleted) game.onTableDeleted();
         // Things still being added to the old table finish first, so none are left behind.
         await Promise.race([
@@ -405,6 +409,8 @@
             this.ui = this.emptyUI();
             this.isConfirmationDialogOpen = false;
             this.confirmCallback = null;
+            this.confirmState = null; // the open question: { type, slice, stillValid } (see confirm)
+            this.handPage = 0; // which cards of a big hand are shown
             this.isMuted = false;
             this.playersInitiallyLoaded = {}; // Track initial disconnected state for sound suppression
             this.joinTime = Date.now(); // Timestamp when this client first fully synced the game state
@@ -446,12 +452,21 @@
         }
 
         parseVector3(str) {
-            const parts = str.split(" ").map(parseFloat);
+            const parts = str.trim().split(/[\s,]+/).map(parseFloat);
             return new BS.Vector3(parts[0] || 0, parts[1] || 0, parts[2] || 0);
         }
 
         log(...args) {
             if (this.params.debug) console.log("[UNO Banter]", ...args);
+        }
+
+        // A sound saved in the game state. The host plays its own at once, before the room echoes it back.
+        playSoundOnce(sound) {
+            this._playedSounds = this._playedSounds || [];
+            const id = `${sound.file}|${sound.ts}`;
+            if (this._playedSounds.includes(id)) return;
+            this._playedSounds = [...this._playedSounds.slice(-19), id];
+            this.playLocalSound(sound.file);
         }
 
         playLocalSound(soundFile) {
@@ -623,17 +638,62 @@
             timerText.text = "";
             timerText.SetStyles({ backgroundColor: 'rgba(0, 0, 0, 0)', color: 'rgba(255, 51, 51, 1)', fontSize: '20px', fontWeight: 'bold' });
 
-            // 2. Hand UI (Only visible to local user, floating/tilted)
+            return {
+                root: sliceRoot,
+                wedgeMat: matNormal,
+                statusObj, sRoot, nameText, statusText, timerText,
+                handReady: false, handParts: null, handBusy: null // (see showHandPanel)
+            };
+        }
+
+        // The hand panel is large and only its own player sees it, so it exists only at the local
+        // player's seat: it is built when they sit down there and deleted when they leave it.
+        showHandPanel(slice, index, wanted) {
+            if (slice.handBusy || slice.handReady === wanted || Date.now() < (slice.handRetryAt || 0)) return;
+            slice.handBusy = (async () => {
+                let done = false;
+                try {
+                    if (wanted) {
+                        Object.assign(slice, await this.buildHand(slice));
+                        slice.handReady = true;
+                    } else await this.deleteHand(slice);
+                    done = true;
+                } catch (err) {
+                    console.warn("[UNO Banter] The hand panel could not be built or deleted:", err);
+                    slice.handRetryAt = Date.now() + 5000;
+                    await this.deleteHand(slice).catch(() => { });
+                }
+                slice.handBusy = null;
+                if (done && this.ui.slices[index] === slice) this.updateUI();
+            })();
+        }
+
+        async deleteHand(slice) {
+            if (this.confirmState && this.confirmState.slice === slice) this.closeConfirm();
+            const parts = slice.handParts;
+            slice.handReady = false;
+            slice.handParts = slice.hRoot = null;
+            if (!parts) return;
+            // The elements first: deleting only the object would leave them in the page's list.
+            try { if (parts.hRoot) parts.hRoot.Destroy(); } catch (err) { console.warn(err); }
+            await new Promise(r => setTimeout(r, 60));
+            destroyTree(parts.handObj);
+        }
+
+        // Floating and tilted towards its player.
+        async buildHand(slice) {
             const handObj = await new BS.GameObject({
                 name: "UNO_HandUI",
-                parent: sliceRoot,
+                parent: slice.root,
                 localPosition: new BS.Vector3(0, 1.35, 1.18),
                 localEulerAngles: new BS.Vector3(60, 180, 0),
                 localScale: new BS.Vector3(0.08, 0.08, 0.08)
             }).Async();
 
+            slice.handParts = { handObj }; // so a half-built hand can be deleted too
             const hPanel = await handObj.AddComponent(new BS.BanterUI(new BS.Vector2(900, 900), false));
             const hRoot = hPanel.CreateVisualElement();
+            slice.handParts.hRoot = hRoot;
             await hRoot.Async();
             hRoot.SetStyles({
                 backgroundColor: 'rgba(25, 25, 25, 0.93)',
@@ -684,21 +744,16 @@
 
             const playBtn = await createBtn(hPanel, actionsRow, "PLAY CARD", "#4CAF50", () => {
                 if (this.selectedCardIds.length > 0) {
+                    const cardId = this.selectedCardIds[0];
                     const localPlayer = this.gameState.players[scene.localUser.uid];
-                    const cardToPlay = localPlayer.hand.find(c => c.id === this.selectedCardIds[0]);
+                    const cardToPlay = localPlayer.hand.find(c => c.id === cardId);
 
                     // For wild cards, we just confirm playing the card. Color choice happens after the state update.
-                    if (cardToPlay && (cardToPlay.type === "wild" || cardToPlay.type === "wild_draw_4")) {
-                        this.confirm("Play this Wild card?", () => {
-                            this.sendAction("play-card", { cardId: this.selectedCardIds[0] });
-                            this.selectedCardIds = [];
-                        });
-                    } else {
-                        this.confirm("Play this card?", () => {
-                            this.sendAction("play-card", { cardId: this.selectedCardIds[0] });
-                            this.selectedCardIds = [];
-                        });
-                    }
+                    const isWild = cardToPlay && (cardToPlay.type === "wild" || cardToPlay.type === "wild_draw_4");
+                    this.confirm(isWild ? "Play this Wild card?" : "Play this card?", () => {
+                        this.sendAction("play-card", { cardId });
+                        this.selectedCardIds = [];
+                    }, () => this.canPlayNow(cardId));
                 }
             });
             const drawBtn = await createBtn(hPanel, actionsRow, "DRAW CARD", "#FF9800", () => {
@@ -706,17 +761,23 @@
                 this.confirm(pending > 0 ? `Take ${pending} cards and end your turn?` : "Draw a card?", () => {
                     this.sendAction("draw-card");
                     this.selectedCardIds = [];
-                });
+                }, (state, me) => state.currentPlayerId === me.id && !me.hasDrawnThisTurn && (state.pendingDraw || 0) === pending);
             });
             const passBtn = await createBtn(hPanel, actionsRow, "PASS", "#607D8B", () => {
                 this.confirm("Pass your turn?", () => {
                     this.sendAction("pass-turn");
                     this.selectedCardIds = [];
-                });
+                }, (state, me) => state.currentPlayerId === me.id && me.hasDrawnThisTurn);
             });
             const unoBtn = await createBtn(hPanel, actionsRow, "UNO!", "#F44336", () => {
                 this.sendAction("call-uno");
             });
+            const moreBtn = await createBtn(hPanel, actionsRow, "MORE CARDS", "#3F51B5", () => {
+                if (this.isConfirmationDialogOpen) return;
+                this.handPage++; // (updateUI goes back to the first cards after the last)
+                this.updateUI();
+            });
+            moreBtn.SetStyles({ display: 'none' });
             const turnIndicatorBtn = await createBtn(hPanel, actionsRow, "WAITING...", "#444444", () => {});
 
             const cardsScroll = hPanel.CreateScrollView(hRoot);
@@ -804,14 +865,11 @@
                 backgroundColor: 'rgba(0, 0, 0, 0)'
             });
 
-            await createBtn(hPanel, confirmButtonsRow, "CANCEL", "#F44336", () => {
-                this.isConfirmationDialogOpen = false;
-                confirmOverlay.SetStyles({ display: 'none' });
-            });
+            await createBtn(hPanel, confirmButtonsRow, "CANCEL", "#F44336", () => this.closeConfirm());
             await createBtn(hPanel, confirmButtonsRow, "CONFIRM", "#4CAF50", () => {
-                if (this.confirmCallback) this.confirmCallback();
-                this.isConfirmationDialogOpen = false;
-                confirmOverlay.SetStyles({ display: 'none' });
+                const callback = this.confirmCallback;
+                this.closeConfirm();
+                if (callback) callback();
             });
 
             const colorChoiceRow = hPanel.CreateVisualElement(confirmOverlay);
@@ -889,10 +947,7 @@
             }
 
             return {
-                root: sliceRoot,
-                wedgeMat: matNormal,
-                statusObj, sRoot, nameText, statusText, timerText,
-                handObj, hRoot, actionsRow, playBtn, drawBtn, passBtn, unoBtn, selectionLabel, cardsGrid, cardUIs,
+                handObj, hRoot, actionsRow, playBtn, drawBtn, passBtn, unoBtn, moreBtn, selectionLabel, cardsGrid, cardUIs,
                 confirmOverlay, confirmMsg, confirmButtonsRow, colorChoiceRow, swapChoiceRow, swapPlayerBtns, hPanel, turnIndicatorBtn
             };
         }
@@ -1195,11 +1250,14 @@
             this.ui.rulesLabel = rulesLabel;
         }
 
-        confirm(message, callback, previewCards = null, confirmationType = 'default') {
+        // Asks the local player something on their hand panel. `stillValid(state, me)` says whether a
+        // yes/no question still makes sense after the table has changed (see checkConfirm).
+        confirm(message, callback, stillValid = null, confirmationType = 'default') {
             const localPlayer = this.gameState.players[scene.localUser.uid];
             if (!localPlayer) return;
             const slice = this.ui.slices[localPlayer.position];
-            if (!slice) return;
+            if (!slice || !slice.handReady) return;
+            this.confirmState = { type: confirmationType, slice, stillValid };
 
             slice.confirmMsg.text = message;
             this.confirmCallback = callback;
@@ -1222,19 +1280,7 @@
                 }
             } else if (confirmationType === 'choose-player-swap') {
                 if (slice.swapChoiceRow && slice.swapPlayerBtns) {
-                    // Populate the pre-created swap buttons with opponent info
-                    const opponents = Object.values(this.gameState.players).filter(p => p.id !== scene.localUser.uid);
-                    slice.swapPlayerBtns.forEach((btn, idx) => {
-                        if (idx < opponents.length) {
-                            btn.text = opponents[idx].name + ` (${opponents[idx].hand.length})`;
-                            btn._swapTargetId = opponents[idx].id;
-                            btn.SetStyles({ display: 'flex' });
-                        } else {
-                            btn.text = "";
-                            btn._swapTargetId = null;
-                            btn.SetStyles({ display: 'none' });
-                        }
-                    });
+                    this.fillSwapButtons(slice);
                     slice.swapChoiceRow.SetStyles({ display: 'flex' });
                 }
             } else {
@@ -1242,6 +1288,52 @@
             }
         }
 
+        // The pre-created swap buttons, one for each other player there is now.
+        fillSwapButtons(slice) {
+            const opponents = Object.values(this.gameState.players).filter(p => p.id !== scene.localUser.uid);
+            slice.swapPlayerBtns.forEach((btn, idx) => {
+                const p = opponents[idx];
+                btn.text = p ? `${p.name} (${p.hand.length})` : "";
+                btn._swapTargetId = p ? p.id : null;
+                btn.SetStyles({ display: p ? 'flex' : 'none' });
+            });
+        }
+
+        closeConfirm() {
+            const open = this.confirmState;
+            this.isConfirmationDialogOpen = false;
+            this.confirmCallback = null;
+            this.confirmState = null;
+            if (open && open.slice.handReady && open.slice.confirmOverlay) open.slice.confirmOverlay.SetStyles({ display: 'none' });
+        }
+
+        // After any change to the table: closes the open question if it no longer applies, and only then
+        // (another player's move used to close it every time).
+        checkConfirm() {
+            const open = this.confirmState;
+            if (!open) return;
+            const state = this.gameState, uid = scene.localUser.uid, me = state.players[uid];
+            let keep = !!me && state.gameStarted && !state.winner && this.ui.slices[me.position] === open.slice;
+            if (keep) {
+                const mustChoose = state.awaitingColorChoice === uid ? 'choose-color' : state.awaitingSevenSwapChoice === uid ? 'choose-player-swap' : 'default';
+                keep = open.type === mustChoose && (open.type !== 'default' || !open.stillValid || !!open.stillValid(state, me));
+            }
+            if (!keep) this.closeConfirm();
+            else if (open.type === 'choose-player-swap') this.fillSwapButtons(open.slice); // someone may have left
+        }
+
+        // Whether the local player could play this card as the table is now (in turn, or by jumping in).
+        canPlayNow(cardId) {
+            const state = this.gameState, me = state.players[scene.localUser.uid];
+            const card = me && me.hand.find(c => c.id === cardId);
+            if (!card || !state.currentCard || state.awaitingColorChoice || state.awaitingSevenSwapChoice) return false;
+            const rules = state.houseRules || {};
+            if (state.currentPlayerId !== me.id) {
+                return !!rules.jumpIn && card.color !== "black" && card.color === state.currentCard.color && card.value === state.currentCard.value && state.pendingDraw === 0;
+            }
+            if (me.hasDrawnThisTurn && rules.playAnyAfterDraw === false && card.id !== me.lastDrawnCardId) return false;
+            return this.isValidPlay(card, state.currentCard, state.pendingDraw, rules);
+        }
 
         // Helper to get card text for Uno
         getCardText(card) {
@@ -1366,7 +1458,11 @@
                 newGameState = newGameStateRaw ? JSON.parse(newGameStateRaw) : null;
             } catch (error) {
                 this.log("Error parsing game state from space:", error);
-                return;
+                if (this.gameState) return; // carry on with the last good one
+                newGameState = null; // nothing to carry on with: an empty table, which the next action saves
+            }
+            if (newGameState) {
+                for (const p of [...Object.values(newGameState.players || {}), ...(newGameState.queue || [])]) if (p) p.name = cleanName(p.name);
             }
             // The host tenure in the first state this device reads (none, if it has no host): only that
             // one predates this device, so only it may use the writer's clock (see hostChangeAge).
@@ -1392,9 +1488,7 @@
                 const oldSound = this.gameState ? this.gameState.lastSound : null;
                 if (newGameState.lastSound && (!oldSound || newGameState.lastSound.ts !== oldSound.ts)) {
                     // Only play sounds triggered after we joined
-                    if (this.gameState) {
-                        this.playLocalSound(newGameState.lastSound.file);
-                    }
+                    if (this.gameState) this.playSoundOnce(newGameState.lastSound);
                 }
 
                 if (JSON.stringify(this.gameState) !== JSON.stringify(newGameState)) {
@@ -1455,11 +1549,13 @@
             if (this.gameState._triggerSound) {
                 this.gameState.lastSound = { file: this.gameState._triggerSound, ts: Date.now() };
                 delete this.gameState._triggerSound;
+                this.playSoundOnce(this.gameState.lastSound);
             }
 
-
             scene.SetPublicSpaceProps({ [this.stateKey]: JSON.stringify(this.gameState) }); // Changed STATE_KEY to this.stateKey
-            this.sync(); // Sync immediately after updating the space state
+            // Not sync(): the room's copy is still the old one until our write comes back, so that put the
+            // host back a step for a moment and played the previous sound again.
+            this.updateUI();
         }
 
         // Function to send actions and update BanterSpace state
@@ -1498,7 +1594,7 @@
             let newState = JSON.parse(JSON.stringify(currentSpaceState));
 
             // Apply game logic based on action
-            const updated = this.applyGameLogic(newState, action, senderUid || localUser.uid, localUser.name, data);
+            const updated = this.applyGameLogic(newState, action, senderUid || localUser.uid, cleanName(localUser.name), data);
 
             if (updated) {
                 // If the logic triggered a sound, sync it
@@ -1556,6 +1652,7 @@
             }
 
             const player = state.players[userId];
+            const before = JSON.stringify(state);
 
             switch (action) {
                 case "set-ai-level":
@@ -1590,13 +1687,21 @@
                         // Table full: take over an AI's seat (its hand, its turn, anything it was choosing).
                         const ai = state.players[aiSeat];
                         delete state.players[aiSeat];
-                        state.players[userId] = { ...ai, id: userId, name: userName };
-                        for (const k of ['currentPlayerId', 'awaitingColorChoice', 'awaitingSevenSwapChoice']) {
-                            if (state[k] === aiSeat) state[k] = userId;
+                        // Whoever has been waiting in the queue longest gets the seat, and this player queues.
+                        let taker = { id: userId, name: userName };
+                        const waiting = state.queue.find(q => scene.users[q.id]);
+                        if (waiting) {
+                            state.queue = [...state.queue.filter(q => q !== waiting), taker];
+                            taker = waiting;
                         }
-                        if (state.winner === aiSeat) state.winner = userId;
+                        // (the AI's points stay the AI's: the player starts from 0, as anyone who joins does)
+                        state.players[taker.id] = { ...ai, id: taker.id, name: taker.name, score: 0 };
+                        for (const k of ['currentPlayerId', 'awaitingColorChoice', 'awaitingSevenSwapChoice']) {
+                            if (state[k] === aiSeat) state[k] = taker.id;
+                        }
+                        if (state.winner === aiSeat) state.winner = taker.id;
                         // A 7-0 swap dialog opened before this may still name the AI: it means this seat now.
-                        state.seatTakeovers = { ...(state.seatTakeovers || {}), [aiSeat]: userId };
+                        state.seatTakeovers = { ...(state.seatTakeovers || {}), [aiSeat]: taker.id };
                         this.triggerSound(state, "join");
                         break;
                     }
@@ -1675,7 +1780,7 @@
                 case "play-card": {
                     // Issue E note: awaitingSevenSwapChoice is checked on line below — this prevents
                     // jump-in during a pending 7-swap, so a second 7 can't overwrite the first swap choice.
-                    if (!player || state.winner || state.awaitingColorChoice || state.awaitingSevenSwapChoice) break;
+                    if (!player || !state.gameStarted || state.winner || state.awaitingColorChoice || state.awaitingSevenSwapChoice) break;
 
                     const cardToPlay = player.hand.find(c => c.id === data.cardId);
                     if (!cardToPlay) break;
@@ -1720,7 +1825,7 @@
                     break;
                 }
                 case "draw-card": {
-                    if (player && state.currentPlayerId === userId && !state.winner && !state.awaitingColorChoice && !state.awaitingSevenSwapChoice) {
+                    if (player && state.gameStarted && state.currentPlayerId === userId && !player.hasDrawnThisTurn && !state.winner && !state.awaitingColorChoice && !state.awaitingSevenSwapChoice) {
                         if (state.pendingDraw > 0) {
                             this.drawCardsForPlayer(state, userId, state.pendingDraw);
                             state.pendingDraw = 0;
@@ -1798,7 +1903,7 @@
                     break;
                 case "call-uno":
                     // UNO can be called at 2 cards (before playing second-to-last) or 1 card (after playing).
-                    if (player && (player.hand.length === 1 || player.hand.length === 2)) {
+                    if (player && !player.hasCalledUno && (player.hand.length === 1 || player.hand.length === 2)) {
                         player.hasCalledUno = true;
                         this.triggerSound(state, "uno");
                     }
@@ -1900,6 +2005,7 @@
                     const timedOutPlayerId = data.timedOutPlayerId;
                     if (state.players[timedOutPlayerId]) {
                         this.log(`Player ${timedOutPlayerId} timed out and is being removed.`);
+                        const facingDraw = state.awaitingColorChoice !== timedOutPlayerId; // (as in leave-game: their own +4 stays for the next player)
 
                         // If the timed out player was awaiting a wild color choice, resolve it with a random color
                         if (state.awaitingColorChoice === timedOutPlayerId && state.lastPlayedWildCard) {
@@ -1919,7 +2025,7 @@
 
                         // If the timed out player was the current player, advance turn before deleting
                         if (state.currentPlayerId === timedOutPlayerId) {
-                            state.pendingDraw = 0;
+                            if (facingDraw) state.pendingDraw = 0;
                             this.nextTurn(state, timedOutPlayerId);
                         }
                         this.rememberSeat(state, state.players[timedOutPlayerId]);
@@ -1949,6 +2055,10 @@
                     }
                     break;
             }
+
+            // Refused, or nothing to do: nothing is saved. (Writing the whole table again anyway could undo
+            // another player's move made at the same moment.)
+            if (JSON.stringify(state) === before) return null;
 
             state.lastAction = { action, userId, data, timestamp: netNow() };
             return state;
@@ -2197,7 +2307,7 @@
                     this.declareWinner(state, playingUserId);
                 } else {
                     // Skip immediate UNO check on 0-rotation since players just acquired new hands
-                    const isZeroCard = cardToPlay.value === "0";
+                    const isZeroCard = cardToPlay.value === "0" && !!(state.houseRules && state.houseRules.sevenZero);
                     this.nextTurn(state, playingUserId, isZeroCard);
                     this.triggerSound(state, "play_card");
                 }
@@ -2390,7 +2500,7 @@
             if (!this.gameState || this.isConfirmationDialogOpen) return;
             const localPlayer = this.gameState.players[scene.localUser.uid];
             if (!localPlayer || !localPlayer.hand) return;
-            const card = localPlayer.hand[index];
+            const card = localPlayer.hand[this.handPage * MAX_HAND_CARDS + index];
             if (!card) return;
 
             // In Uno, typically only one card is selected to play
@@ -2412,6 +2522,7 @@
             const localPlayer = players[localUid];
             const isMyTurn = this.gameState.currentPlayerId === localUid;
             const userIsHost = this.isHost(); // Get host status
+            this.checkConfirm();
 
             const numPlayers = Object.keys(players).length;
             const queue = this.gameState.queue || [];
@@ -2528,7 +2639,7 @@
                     slice.statusText.text = "";
                     slice.timerText.text = "";
                     slice.sRoot.SetStyles({ display: 'none' });
-                    slice.hRoot.SetStyles({ display: 'none' });
+                    this.showHandPanel(slice, i, false);
                     if (slice.wedgeMat) slice.wedgeMat.color = new BS.Vector4(0.15, 0.15, 0.15, 1);
                     continue;
                 }
@@ -2552,9 +2663,13 @@
 
                 if (isLocalUser) {
                     // Always show the hand UI for the local player so they can see confirmation dialogs
-                    slice.hRoot.SetStyles({ display: 'flex' });
-
                     const isGameActive = this.gameState.gameStarted && !this.gameState.winner;
+                    this.showHandPanel(slice, i, true);
+                    if (!slice.handReady) { // still being built: updateUI runs again when it's there
+                        slice.statusText.text = isGameActive ? (isMyTurn ? "YOUR TURN" : "WAITING") : "";
+                        continue;
+                    }
+                    slice.hRoot.SetStyles({ display: 'flex' });
 
                     if (isGameActive) {
                         slice.statusText.text = isMyTurn ? "YOUR TURN" : "WAITING";
@@ -2597,7 +2712,13 @@
                                 cardUI.container.SetStyles({ display: 'none' });
                             });
 
-                            localPlayer.hand.forEach((card, idx) => {
+                            const pages = Math.max(1, Math.ceil(localPlayer.hand.length / MAX_HAND_CARDS));
+                            if (this.handPage >= pages) this.handPage = 0;
+                            const firstShown = this.handPage * MAX_HAND_CARDS;
+                            slice.moreBtn.text = `CARDS ${firstShown + 1}-${Math.min(firstShown + MAX_HAND_CARDS, localPlayer.hand.length)} OF ${localPlayer.hand.length}: MORE`;
+                            slice.moreBtn.SetStyles({ display: pages > 1 ? 'flex' : 'none' });
+
+                            localPlayer.hand.slice(firstShown, firstShown + MAX_HAND_CARDS).forEach((card, idx) => {
                                 const cardUI = slice.cardUIs[idx];
                                 if (cardUI && card) {
                                     const isSelected = this.selectedCardIds.includes(card.id);
@@ -2670,6 +2791,7 @@
                         slice.drawBtn.SetStyles({ display: 'none' });
                         slice.passBtn.SetStyles({ display: 'none' });
                         slice.unoBtn.SetStyles({ display: 'none' });
+                        slice.moreBtn.SetStyles({ display: 'none' });
                         slice.turnIndicatorBtn.SetStyles({ display: 'none' });
                         slice.selectionLabel.text = "";
 
@@ -2679,25 +2801,10 @@
                         });
                     }
                 } else {
-                    slice.hRoot.SetStyles({ display: 'none' });
+                    this.showHandPanel(slice, i, false); // other players' hands aren't shown here
                     let status = isCurrentPlayer ? "PLAYING" : "WAITING";
                     if (playerAtPos.isDisconnected) status = "DISCONNECTED";
                     slice.statusText.text = status;
-                }
-            }
-
-            // Centralized UI hiding for confirmation dialog
-            // Only hide if a confirmation dialog is open AND the condition for it to be open is no longer met
-            if (this.isConfirmationDialogOpen) {
-                // If there's no local player, or no awaiting state matches, hide the dialog
-                const awaitingColor = this.gameState.awaitingColorChoice === localUid;
-                const awaitingSwap = this.gameState.awaitingSevenSwapChoice === localUid;
-                if (!localPlayer || (!awaitingColor && !awaitingSwap)) {
-                    this.isConfirmationDialogOpen = false;
-                    const localPlayerSlice = localPlayer ? this.ui.slices[localPlayer.position] : null;
-                    if (localPlayerSlice && localPlayerSlice.confirmOverlay) {
-                        localPlayerSlice.confirmOverlay.SetStyles({ display: 'none' });
-                    }
                 }
             }
         }
