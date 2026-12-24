@@ -79,7 +79,7 @@ For more than one table in a space, give each one its own `instance`:
 1. Click **JOIN GAME**.
 2. The host clicks **START GAME** once there are at least 2 players. The host can add AI players with **+ AI**, and choose the house rules with **⚙ RULES** before the game.
 3. On your turn, tap a card that matches the top card's colour or symbol and click **PLAY CARD**, or draw. With more than 20 cards, the **MORE** button shows the rest.
-4. Click **UNO!** when you play your second-to-last card. If you don't, you draw 2 cards.
+4. Click **UNO!** when you play your second-to-last card. If you don't, you draw 2 cards. With the Auto UNO Penalty rule off, the others have to spot it and click **CATCH**.
 5. First to empty their hand wins, and scores the cards left in the other hands.
 
 A turn lasts 90 seconds; a player who doesn't play in that time leaves the table. One player is the host. **CLAIM HOST** takes over when the host has left or isn't playing.

@@ -772,6 +772,11 @@
             const unoBtn = await createBtn(hPanel, actionsRow, "UNO!", "#F44336", () => {
                 this.sendAction("call-uno");
             });
+            // Only with Auto UNO Penalty off, while someone who forgot to call UNO can be caught
+            const catchBtn = await createBtn(hPanel, actionsRow, "CATCH!", "#E91E63", () => {
+                if (catchBtn._targetId) this.sendAction("catch-uno", { targetPlayerId: catchBtn._targetId });
+            });
+            catchBtn.SetStyles({ display: 'none' });
             const moreBtn = await createBtn(hPanel, actionsRow, "MORE CARDS", "#3F51B5", () => {
                 if (this.isConfirmationDialogOpen) return;
                 this.handPage++; // (updateUI goes back to the first cards after the last)
@@ -947,7 +952,7 @@
             }
 
             return {
-                handObj, hRoot, actionsRow, playBtn, drawBtn, passBtn, unoBtn, moreBtn, selectionLabel, cardsGrid, cardUIs,
+                handObj, hRoot, actionsRow, playBtn, drawBtn, passBtn, unoBtn, catchBtn, moreBtn, selectionLabel, cardsGrid, cardUIs,
                 confirmOverlay, confirmMsg, confirmButtonsRow, colorChoiceRow, swapChoiceRow, swapPlayerBtns, hPanel, turnIndicatorBtn
             };
         }
@@ -1531,7 +1536,7 @@
                 houseRules: {
                     stacking: true,           // Allow stacking draw_2 on draw_2, wild_draw_4 on draw cards
                     playAnyAfterDraw: true,   // Allow playing any valid card after drawing (not just the drawn card)
-                    autoUnoPenalty: true,      // Automatically enforce UNO penalty (vs requiring another player to catch)
+                    autoUnoPenalty: true,      // Automatically enforce UNO penalty (off: another player has to CATCH them)
                     forcePlay: false,         // If you draw a playable card, it is played automatically
                     drawToPlay: false,        // Keep drawing until you get a playable card, then play it
                     sevenZero: false,         // 7 = swap hands with chosen player, 0 = rotate all hands
@@ -1905,9 +1910,20 @@
                     // UNO can be called at 2 cards (before playing second-to-last) or 1 card (after playing).
                     if (player && !player.hasCalledUno && (player.hand.length === 1 || player.hand.length === 2)) {
                         player.hasCalledUno = true;
+                        player.unoOpen = false;
                         this.triggerSound(state, "uno");
                     }
                     break;
+                case "catch-uno": {
+                    // With Auto UNO Penalty off: another player saw that they didn't call UNO.
+                    const target = data && state.players[data.targetPlayerId];
+                    if (player && state.gameStarted && !state.winner && target && target.id !== userId && this.canCatch(state, target)) {
+                        target.unoOpen = false;
+                        this.drawCardsForPlayer(state, target.id, 2);
+                        this.triggerSound(state, "draw_card");
+                    }
+                    break;
+                }
                 case "choose-wild-color": {
                     const validColors = ["red", "green", "blue", "yellow"];
                     if (state.awaitingColorChoice === userId && state.lastPlayedWildCard && data.chosenColor && validColors.includes(data.chosenColor)) {
@@ -1970,6 +1986,7 @@
                         // Reset UNO flags for both after the check
                         player.hasCalledUno = false;
                         swapTarget.hasCalledUno = false;
+                        swapTarget.unoOpen = false;
 
                         // Check for win after swap — either player may now have 0 cards
                         if (player.hand.length === 0) {
@@ -2064,6 +2081,11 @@
             return state;
         }
 
+        // Whether this player went down to one card without calling UNO, and nobody has caught them yet.
+        canCatch(state, player) {
+            return !!state.houseRules && state.houseRules.autoUnoPenalty === false && !!player.unoOpen && !player.hasCalledUno && (player.hand || []).length === 1;
+        }
+
         // Notes where a leaving player sat, so they get the same seat back if they rejoin.
         rememberSeat(state, player) {
             if (!player) return;
@@ -2146,6 +2168,7 @@
             playerIds.forEach(id => {
                 state.players[id].hand = [];
                 state.players[id].hasCalledUno = false;
+                state.players[id].unoOpen = false;
                 state.players[id].hasDrawnThisTurn = false; // Initialize for new game
                 state.players[id].lastDrawnCardId = null; // Reset drawn card tracking
                 this.drawCardsForPlayer(state, id, 7); // Deal 7 cards
@@ -2440,6 +2463,12 @@
                     this.drawCardsForPlayer(state, previousPlayerId, 2);
                 }
             }
+            // With the automatic penalty off, the other players can catch them instead (see catch-uno), until
+            // they call it. Not someone who was handed one card by the 7-0 rule.
+            if (previousPlayer) {
+                previousPlayer.unoOpen = !skipUnoCheck && !!state.houseRules && state.houseRules.autoUnoPenalty === false &&
+                    previousPlayer.hand.length === 1 && !previousPlayer.hasCalledUno;
+            }
             // The call counts for as long as they are down to one card, so it isn't needed again before the
             // last card is played. Any other hand size (if not skipping the check): the next one needs its own call.
             if (previousPlayer && !skipUnoCheck && previousPlayer.hand.length !== 1) {
@@ -2494,6 +2523,7 @@
                 state.players[playerIds[i]].hand = hands[sourceIndex];
                 // Reset UNO flags since hand sizes changed
                 state.players[playerIds[i]].hasCalledUno = false;
+                state.players[playerIds[i]].unoOpen = false;
             }
         }
 
@@ -2615,7 +2645,7 @@
                 const ruleTexts = [];
                 if (rules.stacking === false) ruleTexts.push("No Stacking");
                 if (rules.playAnyAfterDraw === false) ruleTexts.push("Draw-Only Play");
-                if (rules.autoUnoPenalty === false) ruleTexts.push("No Auto UNO Penalty");
+                if (rules.autoUnoPenalty === false) ruleTexts.push("No Auto UNO Penalty (use CATCH)");
                 if (rules.forcePlay) ruleTexts.push("Force Play");
                 if (rules.drawToPlay) ruleTexts.push("Draw to Play");
                 if (rules.sevenZero) ruleTexts.push("7-0");
@@ -2778,6 +2808,11 @@
                             // Show UNO button at 2 cards (before playing second-to-last) or 1 card (after playing). This is intentional design.
                             slice.unoBtn.SetStyles({ display: (localPlayer.hand.length === 1 || localPlayer.hand.length === 2) && !localPlayer.hasCalledUno ? 'flex' : 'none' });
 
+                            const forgot = Object.values(players).find(p => p.id !== localUid && this.canCatch(this.gameState, p));
+                            slice.catchBtn._targetId = forgot ? forgot.id : null;
+                            slice.catchBtn.text = forgot ? `CATCH ${forgot.name.toUpperCase()}!` : "CATCH!";
+                            slice.catchBtn.SetStyles({ display: forgot ? 'flex' : 'none' });
+
                             const currentPlayer = players[this.gameState.currentPlayerId];
                             const currentPlayerName = currentPlayer ? currentPlayer.name : "Unknown";
                             slice.turnIndicatorBtn.text = `${currentPlayerName.toUpperCase()}'S TURN`;
@@ -2792,6 +2827,7 @@
                         slice.drawBtn.SetStyles({ display: 'none' });
                         slice.passBtn.SetStyles({ display: 'none' });
                         slice.unoBtn.SetStyles({ display: 'none' });
+                        slice.catchBtn.SetStyles({ display: 'none' });
                         slice.moreBtn.SetStyles({ display: 'none' });
                         slice.turnIndicatorBtn.SetStyles({ display: 'none' });
                         slice.selectionLabel.text = "";
