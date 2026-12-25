@@ -10,6 +10,9 @@ To try it, open <https://uno.firer.at> in Altspace or Banter.
 
 - Skip, reverse, draw and wild cards
 - Hands and turns handled for you
+- AI players (easy or hard) to fill the table or play alone
+- House rules: draw stacking, playing any card after drawing, UNO penalty, force play, draw to play, 7-0 and jump-in
+- A queue: anyone who joins during a game plays in the next one
 - Disconnect handling
 - If the host leaves, another player takes over as host after a few seconds, so timers and turns keep going
 - Switches itself off when you are far from the table, and back on when you return
@@ -74,8 +77,12 @@ For more than one table in a space, give each one its own `instance`:
 ## How to play
 
 1. Click **JOIN GAME**.
-2. On your turn, play a card that matches the top card's colour or symbol, or draw.
-3. First to empty their hand wins.
+2. The host clicks **START GAME** once there are at least 2 players. The host can add AI players with **+ AI**, and choose the house rules with **⚙ RULES** before the game.
+3. On your turn, tap a card that matches the top card's colour or symbol and click **PLAY CARD**, or draw. With more than 20 cards, the **MORE** button shows the rest.
+4. Click **UNO!** when you play your second-to-last card. If you don't, you draw 2 cards. With the Auto UNO Penalty rule off, the others have to spot it and click **CATCH**.
+5. First to empty their hand wins, and scores the cards left in the other hands.
+
+A turn lasts 90 seconds; a player who doesn't play in that time leaves the table. One player is the host. **CLAIM HOST** takes over when the host has left or isn't playing.
 
 ## Files
 

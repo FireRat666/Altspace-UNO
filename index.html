@@ -260,6 +260,9 @@
         <ul>
           <li>Skip, reverse, draw and wild cards</li>
           <li>Hands and turns handled for you</li>
+          <li>AI players (easy or hard) to fill the table or play alone</li>
+          <li>House rules: draw stacking, playing any card after drawing, UNO penalty, force play, draw to play, 7-0 and jump-in</li>
+          <li>A queue: anyone who joins during a game plays in the next one</li>
           <li>Disconnect handling</li>
           <li>If the host leaves, another player takes over as host after a few seconds, so timers and turns keep going</li>
           <li>Switches itself off when you are far from the table, and back on when you return</li>
@@ -272,8 +275,10 @@
         <h2>How to play</h2>
         <ol>
           <li>Click <strong>JOIN GAME</strong>.</li>
-          <li>On your turn, play a card that matches the top card's colour or symbol, or draw.</li>
-          <li>First to empty their hand wins.</li>
+          <li>The host clicks <strong>START GAME</strong> once there are at least 2 players. The host can add AI players with <strong>+ AI</strong>, and choose the house rules with <strong>⚙ RULES</strong> before the game.</li>
+          <li>On your turn, tap a card that matches the top card's colour or symbol and click <strong>PLAY CARD</strong>, or draw. With more than 20 cards, the <strong>MORE</strong> button shows the rest.</li>
+          <li>Click <strong>UNO!</strong> when you play your second-to-last card. If you don't, you draw 2 cards. With the Auto UNO Penalty rule off, the others have to spot it and click <strong>CATCH</strong>.</li>
+          <li>First to empty their hand wins, and scores the cards left in the other hands. A turn lasts 90 seconds; a player who doesn't play in that time leaves the table.</li>
           <li>The <strong>(i)</strong> button shows who made the game, opens this guide in your menu browser, and has a Donate button.</li>
         </ol>
       </section>
@@ -326,7 +331,7 @@
         sound-volume="0.4"
         sound-near="2.5"
         sound-far="10"
-        debug="true">
+        debug="false">
         <bs-gizmo type="position" attribute="position"/>
         <bs-gizmo type="plane" attribute="position" size="3.2 3.2" rotation="90 0 0"/>
       </bs-snippet>
@@ -382,9 +387,8 @@
             transform.localPosition = new BS.Vector3(0, -0.05, 0); // Flush with 0
         }
 
-        window.addEventListener("bs-loaded", async () => {
-            createFloor();
-        });
+        if (window.BS) createFloor(); // already loaded: the event has been and gone
+        else window.addEventListener("bs-loaded", () => createFloor());
       </script>
   </body>
 </html>
